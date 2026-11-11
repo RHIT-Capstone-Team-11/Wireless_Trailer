@@ -3,8 +3,8 @@
 #include "esp_err.h"
 #include "comm_protocol.h"
 
-#define ESP_NOW_ETH_ADDLEN          6
-#define TRAILER_WIRELESS_WIFI_CHANNEL 1
+#define ESP_NOW_ETH_ADDLEN              6
+#define TRAILER_WIRELESS_WIFI_CHANNEL   1
 
 /**
  * @brief Callback function type invoked when a validated light command arrives from the cab.
@@ -33,6 +33,11 @@ esp_err_t trailer_wireless_init(void);
 esp_err_t trailer_wireless_start_pairing(uint32_t timeout_ms);
 
 /**
+* @brief Is trailer pairing
+*/
+bool trailer_wireless_is_pairing(void);
+
+/**
 * @brief callback for when a connection is exstablished
 */
 esp_err_t trailer_wireless_register_pair_callback(trailer_paired_cb_t cb);
@@ -40,7 +45,7 @@ esp_err_t trailer_wireless_register_pair_callback(trailer_paired_cb_t cb);
 /**
  * @brief Clear pairing data (unpair from cab).
  */
-esp_err_t trailer_wireless_rx_unpair(void);
+esp_err_t trailer_wireless_unpair(void);
 
 
 /**
@@ -74,6 +79,16 @@ esp_err_t trailer_wireless_set_cab(const uint8_t *cab_mac);
 esp_err_t trailer_wireless_send_status(const trailer_status_t *status);
 
 /**
+* @brief 
+*/
+esp_err_t trailer_wireless_send(uint8_t msg_type, const trailer_paired_t *payload);
+
+/**
+* @brief
+*/
+esp_err_t trailer_wireless_send_to(const uint8_t *dest_mac, uint8_t msg_type, const trailer_paired_t *payload);
+
+/**
 * @brief Check if cab ACK status update
 */
 bool trailer_wireless_cab_connected(void);
@@ -86,11 +101,4 @@ bool trailer_wireless_cab_connected(void);
  */
 bool trailer_wireless_get_latest_state(trailer_light_state_t *out_state);
 
-/**
- * @brief Check if the wireless link to the truck cab is currently healthy.
- *        Returns false if no valid packets have been received within COMM_TIMEOUT_FAILSAFE_MS.
- * 
- * @return true if link is alive, false if connection timed out.
- */
-bool trailer_wireless_is_link_alive(void);
 
