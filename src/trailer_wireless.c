@@ -1,0 +1,322 @@
+#include "trailer_wireless.h"
+#include <string.h>
+#include "esp_wifi.h"
+#include "esp_netif.h"
+#include "esp_event.h"
+#include "esp_log.h"
+#include "esp_now.h"
+
+#define TR_MAX_PEERS    1U
+#define TRAILER_PEER_TIMEOUT_TICKS pdMS_TO_TICKS(3000)
+
+static const char *TAG = "TRAILER_WIRELESS";
+
+typedef struct {
+    uint8_t mac[ESP_NOW_ETH_ALEN];
+    bool is_paired; 
+    bool is_connected;
+    TickType_t last_seen_tick;
+} trailer_peer_entry_t;
+
+static trailer_peer_entry_t s_peers[TR_MAX_PEERS];
+static uint8_t s_peer_count = 0U;
+static uint8_t s_sequence_id = 0U;
+static uint8_t s_pairing_token = 0U;
+
+static bool s_is_pairing = false;
+static trailer_paired_cb_t s_pair_cb = NULL;
+static trailer_light_cb_t s_light_cb = NULL;
+static trailer_light_state_t s_latest_light_state = { .raw = 0U };
+static bool s_has_light_state = false;
+
+static void on_data_sent(const uint8_t *mac_addr, esp_now_send_status_t status) {
+    if (mac_addr == NULL) {
+        return;
+    }
+    for (uint8_t i = 0U; i < s_peer_count; i++) {
+        if (memcmp(s_peers[i].mac, mac_addr, ESP_NOW_ETH_ALEN) == 0) {
+            s_peers[i].is_connected = (status == ESP_NOW_SEND_SUCCESS);
+            if (status == ESP_NOW_SEND_SUCCESS) {
+                s_peers[i].last_seen_tick = xTaskGetTickCount();
+            }
+            break;
+        }
+    }
+}
+
+static void on_data_recv(const esp_now_recv_info_t *recv_info, const uint8_t *data, int data_len) {
+    if ((recv_info == NULL) || (data == NULL) || (data_len != (int)sizeof(trailer_message_t))) {
+        // add err send
+        return;
+    }
+
+    const trailer_message_t *msg = (const trailer_message_t *)data; 
+    if (!comm_validate_message(msg)) {
+        ESP_LOGW(TAG, "Received invalid or corrupted packet");
+        return;
+    }
+
+    const uint8_t *src_mac = recv_info->src_addr;
+
+    switch (msg->msg_type) {
+        case COMM_MSG_PAIR_REQ:
+            if (s_is_pairing) {
+                ESP_LOGI(TAG, "Pair request recieved from %02X:%02X:%02X:%02X:%02X:%02X", src_mac[0], src_mac[1], src_mac[2], src_mac[3], src_mac[4], src_mac[5]);
+                (void)trailer_wireless_set_cab(src_mac);
+               
+                trailer_payload_t resp_payload;
+                (void)memset(&resp_payload, 0, sizeof(resp_payload));
+                resp_payload.pair_info.trailer_index = msg->payload.pair_info.trailer_index;
+                resp_payload.pair_info.pairing_token = msg->payload.pair_info.pairing_token;
+
+                (void)trailer_wireless_send_to(src_mac, COMM_MSG_PAIR_RESP, &resp_payload);
+               
+                if (s_pair_cb != NULL) {
+                    s_pair_cb(src_mac);
+                }
+            }
+        break;
+
+        case COMM_MSG_PAIR_RESP:
+            if (s_is_pairing) {
+                ESP_LOGI(TAG, "Pair response received from %02X:%02X:%02X:%02X:%02X:%02X", src_mac[0], src_mac[1], src_mac[2], src_mac[3], src_mac[4], src_mac[5]);
+                
+                (void)trailer_wireless_set_cab(src_mac);
+                
+                trailer_payload_t ack_payload;
+                (void)memset(&ack_payload, 0, sizeof(ack_payload));
+                ack_payload.pair_info.trailer_index = msg->payload.pair_info.trailer_index;
+                ack_payload.pair_info.pairing_token = msg->payload.pair_info.pairing_token;
+
+                (void)trailer_wireless_send_to(src_mac, COMM_MSG_PAIR_ACK, &ack_payload);
+                
+                s_is_pairing = false;
+                if (s_pair_cb != NULL) {
+                    s_pair_cb(src_mac);
+                }
+            }
+        break;
+
+        case COMM_MSG_PAIR_ACK:
+            if (s_is_pairing) {
+                if (msg->payload.pair_info.pairing_token != s_pairing_token) {
+                    ESP_LOGW(TAG, "Rejected PAIR_ACK: token mismatch");
+                    break;
+                }
+                
+                ESP_LOGI(TAG, "Pair ACK Received from %02X:%02X:%02X:%02X:%02X:%02X", src_mac[0], src_mac[1], src_mac[2], src_mac[3], src_mac[4], src_mac[5]);
+                for (uint8_t i = 0U; i < s_peer_count; i++) {
+                    if (memcmp(s_peers[i].mac, src_mac, ESP_NOW_ETH_ALEN) == 0) {
+                        s_peers[i].is_paired = true;
+                        s_peers[i].is_connected = true;
+                        s_peers[i].last_seen_tick = xTaskGetTickCount();
+                        break;
+                    }
+                }
+                
+                if (s_pair_cb != NULL) {
+                    s_pair_cb(src_mac);
+                }
+            }
+
+        break;
+
+        case COMM_MSG_LIGHT_DATA:
+            if ((s_peers[0].is_paired) && (memcmp(s_peers[0].mac, src_mac, ESP_NOW_ETH_ALEN))) {
+                s_peers[0].is_connected = true;
+                s_peers[0].last_seen_tick = xTaskGetTickCount();
+                s_latest_light_state = msg->payload.light_state;
+                s_has_light_state = true;
+                
+                if (s_light_cb != NULL) {
+                    s_light_cb(msg->payload.light_state);
+                }
+            }
+        break;
+
+        // OTM shouldn't receive telemtry
+        // case COMM_MSG_TELEMTRY:
+
+        // break;
+
+        default:
+        ESP_LOGW(TAG, "Unkown message type: 0x%02X", msg->msg_type);
+        break;
+
+    }   
+}
+
+esp_err_t trailer_wireless_init(void) {
+    (void)memset(s_peers, 0, sizeof(s_peers));
+    s_peer_count = 0U;
+
+    esp_err_t ret = esp_netif_init();
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "esp_netif_init failed: %s", esp_err_to_name(ret));
+        return ret;
+    }
+
+    ret = esp_event_loop_create_default();
+    if ((ret != ESP_OK) && (ret != ESP_ERR_INVALID_STATE)) {
+        ESP_LOGE(TAG, "esp_event_loop_creat_default failed: %s", esp_err_to_name(ret));
+        return ret;
+    }
+
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    ret = esp_wifi_init(&cfg);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "esp_wifi_init failed: %s", esp_err_to_name(ret));
+    return ret;
+    }
+
+    ret = esp_wifi_start();
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "esp_wifi_start failed: %s", esp_err_to_name(ret));
+        return ret;
+    }
+
+    esp_wifi_set_channel(TRAILER_WIRELESS_WIFI_CHANNEL, WIFI_SECOND_CHAN_NONE);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "esp_wifi_set_channel failed: %s", esp_err_to_name(ret));
+        return ret;
+    }
+
+    ret = esp_now_init();
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "esp_now_init failed: %s", esp_err_to_name(ret));
+        return ret;
+    }
+    
+    ret = esp_now_register_send_cb(on_data_sent);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Register send callback failed: %s", esp_err_to_name(ret));
+        return ret;
+    }
+
+    ret = esp_now_register_recv_cb(on_data_recv);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Register recv callback failed: %s", esp_err_to_name(ret));
+        return ret;
+    }
+
+    ESP_LOGI(TAG, "Trailer wireless (ESP-NOW) initialized on channel %d", TRAILER_WIRELESS_WIFI_CHANNEL);
+    return ESP_OK;
+
+}
+
+esp_err_t trailer_wireless_start_pairing(uint32_t timeout_ms) {
+    s_is_pairing = true;
+    ESP_LOGI(TAG, "Started pairing mode for %lu ms", (unsigned long)timeout_ms);
+    return ESP_OK;
+}
+
+bool trailer_wireless_is_pairing(void) {
+    return s_is_pairing;
+}
+
+esp_err_t trailer_wireless_register_pair_callback(trailer_paired_cb_t cb) {
+    s_pair_cb = cb;
+    return ESP_OK;
+}
+
+esp_err_t trailer_wireless_unpair(void) {
+    for (uint8_t i = 0U, i < s_peer_count, i++) {
+        s_peers[i].is_paired = false;
+        s_peers[i].is_connected = false;
+        esp_now_del_peer(s_peers[i].mac);
+    }
+    return ESP_OK;
+}
+
+esp_err_t trailer_wireless_register_status_callback(trailer_light_cb_t cb) {
+    s_light_cb = cb;
+    return ESP_OK;
+}
+
+bool trailer_wireless_is_paired(void) {
+    return s_peers[0].is_paired;
+}
+
+esp_err_t trailer_wireless_set_cab(const uint8_t *cab_mac) {
+    if (cab_mac == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    esp_now_peer_info_t peer_info;
+    (void)memset(&peer_info, 0, sizeof(peer_info));
+    (void)memcpy(peer_info.peer_addr, cab_mac, ESP_NOW_ETH_ALEN);
+    peer_info.channel = TRAILER_WIRELESS_WIFI_CHANNEL;
+    peer_info.ifidx = WIFI_IF_STA;
+    peer_info.encrypt = false;
+
+    esp_err_t ret = esp_now_add_peer(&peer_info);
+    if ((ret != ESP_OK_) && (ret != ESP_ERR_ESPNOW_EXIST)) {
+        ESP_LOGE(TAG, "esp_now_add_peer failed: %s", esp_err_to_name(ret));
+        return ret;
+    }
+
+    (void)memcpy(s_peers[0].mac, cab_mac, ESP_NOW_ETH_ALEN);
+    s_peers[0].is_paired = true;
+    s_peers[0].is_connected = true;
+    s_peers[0].last_seen_tick = xTaskGetTickCount();
+    s_peer_count = 1U;
+
+    return ESP_OK;
+}
+
+esp_err_t trailer_wireless_send_status(const trailer_status_t *status) {
+    if (status == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    trailer_payload_t payload;
+    (void)memset(&payload, 0, sizeof(payload));
+    payload.telemetry.lamp_fault = status->bulb_fault_detected;
+    payload.telemetry.battery_mv = status->battery_mv;
+    return trailer_wireless_send(COMM_MSG_TELEMTRY, &payload);
+}
+
+esp_err_t trailer_wireless_send(uint8_t msg_type, const trailer_payload_t *payload) {
+    if ((s_peer_count == 0U) || (!s_peers[0].is_paired)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    return trailer_wireless_send_to(s_peers[0].mac, msg_type, payload);
+}
+
+esp_err_t trailer_wireless_send_to(const uint8_t *dest_mac, uint8_t msg_type, const trailer_payload_t *payload) {
+    if (dest_mac == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    trailer_message_t msg;
+    (void)memset(&msg, 0, sizeof(msg));
+    msg.id = COMM_ID;
+    msg.truck_trailer_id = 0U;
+    msg.version = COMM_PROTOCAL_VERSION;
+    msg.msg_type = msg_type;
+    msg.sequence_id = s_sequence_id++;
+
+    if (payload != NULL) {
+        ,sg.payload = *payload;
+    }
+
+    msg.checksum = comm_calc_checksum(&msg);
+
+    return esp_now_send(dest_mac, (const uint8_t*)&msg, sizeof(msg));
+}
+
+bool trailer_wireless_cab_connected(void) {
+    if ((s_peer_count == 0U) || (!s_peers[0].is_paired)) {
+        return false;
+    }
+    TickType_t elapsed = xTaskGetTickCount() - s_peers[0].last_seen_tick;
+    return (s_peers[0].is_connected && (elapsed <= TRAILER_PEER_TIMEOUT_TICKS));
+}
+
+bool trailer_wireless_get_latest_state(trailer_light_state_t *out_state) {
+    if ((out_state == NULL) || (!s_has_light_state)) {
+        return false;
+    }
+    *out_state = s_latest_light_state;
+    return true;
+}
+

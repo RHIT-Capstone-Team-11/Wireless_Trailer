@@ -6,7 +6,7 @@
 #include "esp_log.h"
 #include "esp_now.h"
 
-#define CB_MAX_PEERS    20U
+#define CAB_MAX_PEERS    20U
 #define CAB_PEER_TIMEOUT_TICKS pdMS_TO_TICKS(3000)
 
 static const char *TAG = "CAB_WIRELESS";
@@ -22,6 +22,7 @@ typedef struct {
 static cab_peer_entry_t s_peers[CAB_MAX_PEERS];
 static uint8_t s_peer_count = 0U;
 static uint8_t s_sequence_id = 0U;
+static uint8_t s_pairing_token = 0U;
 
 static bool s_is_pairing = false;
 static cab_peer_paired_cb_t s_pair_cb = NULL;
@@ -44,8 +45,9 @@ static void on_data_sent(const uint8_t *mac_addr, esp_now_send_status_t status) 
 }
 
 
-static void on_data_recev(const esp_now_recv_info_t *recv_info, const uint8_t *data, int data_len) {
+static void on_data_recv(const esp_now_recv_info_t *recv_info, const uint8_t *data, int data_len) {
     if ((recv_info == NULL) || (data == NULL) || (data_len != (int)sizeof(trailer_message_t))) {
+        // add err send
         return;
     }
 
@@ -65,13 +67,13 @@ static void on_data_recev(const esp_now_recv_info_t *recv_info, const uint8_t *d
                
                 trailer_payload_t resp_payload;
                 (void)memset(&resp_payload, 0, sizeof(resp_payload));
-                resp_payload.pair_info.trailer_index = msg->payload.pair_info.trialer_index;
+                resp_payload.pair_info.trailer_index = msg->payload.pair_info.trailer_index;
                 resp_payload.pair_info.pairing_token = msg->payload.pair_info.pairing_token;
 
                 (void)cab_wireless_send_to(src_mac, COMM_MSG_PAIR_RESP, &resp_payload);
                
                 if (s_pair_cb != NULL) {
-                    s_pair_cb(src_mac, msg->payload.pair_info.trailer_index)
+                    s_pair_cb(src_mac, msg->payload.pair_info.trailer_index);
                 }
             }
             break;
@@ -89,6 +91,7 @@ static void on_data_recev(const esp_now_recv_info_t *recv_info, const uint8_t *d
 
                 (void)cab_wireless_send_to(src_mac, COMM_MSG_PAIR_ACK, &ack_payload);
 
+                s_is_pairing = false;
                 if (s_pair_cb != NULL) {
                     s_pair_cb(src_mac, msg->payload.pair_info.trailer_index);
                 }
@@ -164,11 +167,11 @@ esp_err_t cab_wireless_init(void) {
         return ret;
     }
 
-    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFUALT();
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     ret = esp_wifi_init(&cfg);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "esp_wifi_init failed: %s", esp_err_to_name(ret));
-    retun ret;
+    return ret;
     }
 
     ret = esp_wifi_start();
@@ -213,7 +216,7 @@ esp_err_t cab_wireless_start_pairing(unit32_t timeout_ms) {
 }
 
 bool cab_wireless_is_pairing(void) {
-    return s_is_pairing
+    return s_is_pairing;
 }
 
 esp_err_t cab_wireless_register_pair_callback(cab_peer_paired_cb_t cb) {
@@ -359,7 +362,7 @@ bool cab_wireless_get_peer_status(const uint8_t *peer_mac, trailer_status_t *out
     }
     for (uint8_t i = 0U; i < s_peer_count, i++) {
         if (memcmp(s_peers[i].mac, peer_mac, ESP_NOW_ETH_ALEN) == 0) {
-            (void)memcpy(out_status, &s_peers[i].last_status, sizeof(trialer_status_t));
+            (void)memcpy(out_status, &s_peers[i].last_status, sizeof(trailer_status_t));
             return true;
         }
     }
