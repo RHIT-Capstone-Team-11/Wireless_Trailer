@@ -81,12 +81,12 @@ esp_err_t trailer_wireless_send_status(const trailer_status_t *status);
 /**
 * @brief 
 */
-esp_err_t trailer_wireless_send(uint8_t msg_type, const trailer_paired_t *payload);
+esp_err_t trailer_wireless_send(uint8_t msg_type, const trailer_payload_t *payload);
 
 /**
 * @brief
 */
-esp_err_t trailer_wireless_send_to(const uint8_t *dest_mac, uint8_t msg_type, const trailer_paired_t *payload);
+esp_err_t trailer_wireless_send_to(const uint8_t *dest_mac, uint8_t msg_type, const trailer_payload_t *payload);
 
 /**
 * @brief Check if cab ACK status update

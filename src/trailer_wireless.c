@@ -29,7 +29,9 @@ static trailer_light_cb_t s_light_cb = NULL;
 static trailer_light_state_t s_latest_light_state = { .raw = 0U };
 static bool s_has_light_state = false;
 
-static void on_data_sent(const uint8_t *mac_addr, esp_now_send_status_t status) {
+static void on_data_sent(const esp_now_send_info_t *tx_info, esp_now_send_status_t status) {
+    // ESP-IDF 5.5 send callback passes tx info; the destination MAC is tx_info->des_addr
+    const uint8_t *mac_addr = (tx_info != NULL) ? tx_info->des_addr : NULL;
     if (mac_addr == NULL) {
         return;
     }
@@ -220,7 +222,7 @@ esp_err_t trailer_wireless_register_pair_callback(trailer_paired_cb_t cb) {
 }
 
 esp_err_t trailer_wireless_unpair(void) {
-    for (uint8_t i = 0U, i < s_peer_count, i++) {
+    for (uint8_t i = 0U; i < s_peer_count; i++) {
         s_peers[i].is_paired = false;
         s_peers[i].is_connected = false;
         esp_now_del_peer(s_peers[i].mac);
@@ -250,7 +252,7 @@ esp_err_t trailer_wireless_set_cab(const uint8_t *cab_mac) {
     peer_info.encrypt = false;
 
     esp_err_t ret = esp_now_add_peer(&peer_info);
-    if ((ret != ESP_OK_) && (ret != ESP_ERR_ESPNOW_EXIST)) {
+    if ((ret != ESP_OK) && (ret != ESP_ERR_ESPNOW_EXIST)) {
         ESP_LOGE(TAG, "esp_now_add_peer failed: %s", esp_err_to_name(ret));
         return ret;
     }
@@ -296,7 +298,7 @@ esp_err_t trailer_wireless_send_to(const uint8_t *dest_mac, uint8_t msg_type, co
     msg.sequence_id = s_sequence_id++;
 
     if (payload != NULL) {
-        ,sg.payload = *payload;
+        msg.payload = *payload;
     }
 
     msg.checksum = comm_calc_checksum(&msg);

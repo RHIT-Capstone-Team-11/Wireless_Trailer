@@ -29,7 +29,9 @@ static cab_peer_paired_cb_t s_pair_cb = NULL;
 static cab_status_cb_t s_status_cb = NULL;
 
 
-static void on_data_sent(const uint8_t *mac_addr, esp_now_send_status_t status) {
+static void on_data_sent(const esp_now_send_info_t *tx_info, esp_now_send_status_t status) {
+    // ESP-IDF 5.5 send callback passes tx info; the destination MAC is tx_info->des_addr
+    const uint8_t *mac_addr = (tx_info != NULL) ? tx_info->des_addr : NULL;
     if (mac_addr == NULL) {
         return;
     }
@@ -102,7 +104,7 @@ static void on_data_recv(const esp_now_recv_info_t *recv_info, const uint8_t *da
             if (s_is_pairing) {
                 if (msg->payload.pair_info.pairing_token != s_pairing_token) {
                     ESP_LOGW(TAG, "Rejected PAIR_ACK: token mismatch");
-                    break:
+                    break;
                 }
                 
                 ESP_LOGI(TAG, "Pair ACK Received from %02X:%02X:%02X:%02X:%02X:%02X", src_mac[0], src_mac[1], src_mac[2], src_mac[3], src_mac[4], src_mac[5]);
@@ -182,7 +184,7 @@ esp_err_t cab_wireless_init(void) {
 
     esp_wifi_set_channel(CAB_WIRELESS_WIFI_CHANNEL, WIFI_SECOND_CHAN_NONE);
     if (ret != ESP_OK) {
-        ESP_LOGE(TAG< "esp_wifi_set_channel failed: %s", esp_err_to_name(ret));
+        ESP_LOGE(TAG, "esp_wifi_set_channel failed: %s", esp_err_to_name(ret));
         return ret;
     }
 
@@ -209,7 +211,7 @@ esp_err_t cab_wireless_init(void) {
 
 }
 
-esp_err_t cab_wireless_start_pairing(unit32_t timeout_ms) {
+esp_err_t cab_wireless_start_pairing(uint32_t timeout_ms) {
     s_is_pairing = true;
     ESP_LOGI(TAG, "Started pairing mode for %lu ms", (unsigned long)timeout_ms);
     return ESP_OK;
@@ -245,9 +247,9 @@ esp_err_t cab_wireless_add_peer(const uint8_t *peer_mac) {
         return ESP_ERR_NO_MEM;
     }
 
-    esp_now_peer_info_ peer_info;
+    esp_now_peer_info_t peer_info;
     (void)memset(&peer_info, 0, sizeof(peer_info));
-    (void)memset(&peer_info.peer_addr, peer_mac, ESP_NOW_ETH_ALEN);
+    (void)memcpy(peer_info.peer_addr, peer_mac, ESP_NOW_ETH_ALEN);
     peer_info.channel = CAB_WIRELESS_WIFI_CHANNEL;
     peer_info.ifidx = WIFI_IF_STA;
     peer_info.encrypt = false;
@@ -264,7 +266,7 @@ esp_err_t cab_wireless_add_peer(const uint8_t *peer_mac) {
     s_peers[s_peer_count].last_seen_tick = xTaskGetTickCount();
     s_peer_count++;
 
-    esp_LOGI(TAG, "Peer added: %02X:%02X:%02X:%02X:%02X:%02X (total: %u)",
+    ESP_LOGI(TAG, "Peer added: %02X:%02X:%02X:%02X:%02X:%02X (total: %u)",
              peer_mac[0], peer_mac[1], peer_mac[2], peer_mac[3], peer_mac[4], peer_mac[5], s_peer_count);
     return ESP_OK;
 }
@@ -360,7 +362,7 @@ bool cab_wireless_get_peer_status(const uint8_t *peer_mac, trailer_status_t *out
     if ((peer_mac == NULL) || (out_status == NULL)) {
         return false;
     }
-    for (uint8_t i = 0U; i < s_peer_count, i++) {
+    for (uint8_t i = 0U; i < s_peer_count; i++) {
         if (memcmp(s_peers[i].mac, peer_mac, ESP_NOW_ETH_ALEN) == 0) {
             (void)memcpy(out_status, &s_peers[i].last_status, sizeof(trailer_status_t));
             return true;
