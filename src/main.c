@@ -38,7 +38,9 @@ void app_main(void)
     #elif defined(ROLE_OTM)
         ESP_LOGI(TAG, "Role: OTM Initializing.");
         trailer_wireless_init();
-        light_ouputs_init();
+        ESP_ERROR_CHECK(light_outputs_init());
+        // Signals this OTM's lamp follows, saved at pairing. NONE (not paired yet) = all outputs off.
+        ESP_ERROR_CHECK(light_outputs_set_mask(app_config_get_signal_mask()));
     #else
     #error "Neither ROLE_ICM nor ROLE_OTM defined. Select an appropriate build enviroment."
     #endif
