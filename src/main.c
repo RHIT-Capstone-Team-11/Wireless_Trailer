@@ -3,6 +3,10 @@
 #include "nvs_flash.h"
 #include "app_config.h"
 
+// Unit tests (pio test -e otm_test) provide their own app_main, so this one is left out of
+// test builds. UNIT_TEST is set only in [env:otm_test] in platformio.ini.
+#ifndef UNIT_TEST
+
 static const char *TAG = "MAIN"; // used in labeling messages
 
 void app_main(void)
@@ -45,3 +49,5 @@ void app_main(void)
             break;
     }
 }
+
+#endif // UNIT_TEST
