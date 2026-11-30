@@ -4,11 +4,7 @@
 #include <stdbool.h>
 #include "esp_err.h"
 #include "comm_protocol.h"  // For trailer_light_state_t
-
-#define LIGHT_OUTPUT_PIN_LEFT       5
-#define LIGHT_OUTPUT_PIN_RIGHT      3
-#define LIGHT_OUTPUT_PIN_REVERSE    6
-#define LIGHT_OUTPUT_PIN_PARK       4
+#include "board_config.h"   // VEHICLE_INPUT_PIN_* and input thresholds (pins moved there)
 
 /**
  * @brief Callback invoked whenever an input light signal state changes.

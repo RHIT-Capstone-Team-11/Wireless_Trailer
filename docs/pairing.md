@@ -20,7 +20,10 @@ Status: plan, not implemented yet.
 3. **Pairing mode starts.** From the app, the user starts pairing; the ICM listens for OTM broadcasts.
 4. **App lists OTMs.** The app shows every unpaired OTM the ICM can see.
 5. **Identify.** When the user selects an OTM in the app, the ICM tells that OTM to flash its lamp, so
-   the user can see which one on the trailer they just picked.
+   the user can see which one on the trailer they just picked. All of the OTM's outputs blink
+   together at 2 Hz until it's labeled or pairing ends. If it isn't labeled within **60 s**, the
+   flashing stops and the app shows **"pairing failed: lamp not selected"**; the user can select it
+   again to retry.
 6. **Label.** The user names that OTM and picks which signals it follows (see [Labels](#labels)).
 7. **Repeat** steps 5-6 for every OTM on the trailer.
 8. **Finish.** The user turns pairing mode off from the app. The ICM sends each OTM its signal bits;
