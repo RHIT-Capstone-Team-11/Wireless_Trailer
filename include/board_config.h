@@ -14,7 +14,8 @@
  * ------------------------------------------------------------------------- */
 #define VEHICLE_INPUT_PIN_LEFT          (5)
 #define VEHICLE_INPUT_PIN_RIGHT         (3)
-#define VEHICLE_INPUT_PIN_REVERSE       (6)
+#define VEHICLE_INPUT_PIN_REVERSE       (-1)  /* not connected (= GPIO_NUM_NC): backup not tapped yet,
+                                                 read as off (system_plan item 20, J2 pin 6 empty) */
 #define VEHICLE_INPUT_PIN_PARK          (4)
 
 /*
