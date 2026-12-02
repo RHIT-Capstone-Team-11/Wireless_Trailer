@@ -17,6 +17,8 @@ Status: plan, not implemented yet.
 2. **Phone pairs with the ICM.** The ICM's BLE is always on (see
    [system_plan.md item 3](system_plan.md#3-viewing-paired-otms)). The user presses the ICM's pairing
    button (SW3, GPIO40) to let a new phone bond to it; a bonded phone reconnects on its own after that.
+   (Decided 2026-12-01: the button opens a 30 s window; up to 8 bonded phones; one phone connected at
+   a time. Details: [app_protocol.md](app_protocol.md) section 4.)
 3. **Pairing mode starts.** From the app, the user starts pairing; the ICM listens for OTM broadcasts.
 4. **App lists OTMs.** The app shows every unpaired OTM the ICM can see.
 5. **Identify.** When the user selects an OTM in the app, the ICM tells that OTM to flash its lamp, so
@@ -29,6 +31,10 @@ Status: plan, not implemented yet.
 8. **Finish.** The user turns pairing mode off from the app. The ICM sends each OTM its signal bits;
    each OTM saves them and the ICM's MAC in non-volatile memory (NVS). The ICM saves its list of
    OTMs, labels and signal bits in its own NVS. BLE stays on for alerts and the app.
+   - **Updated 2026-12-01:** this saving now happens **per OTM at step 6**, as soon as the ICM replies
+     `OK <MAC>` to its `LABEL`. Finishing (`DONE`) or cancelling (`PAIR CANCEL`) only ends pairing mode,
+     so a dropped phone loses at most the OTM in progress.
+   - Only one OTM blinks at a time: selecting another stops the first without a failure.
 
 If the ICM loses contact with an OTM before that OTM's pairing completes, the ICM reports
 "pairing failed" for that OTM and the user can retry it.
@@ -57,6 +63,12 @@ The OTM stores the signals as one bit each.
 Plain text, one command per message, so the app is simple to build and the ICM can be tested from a
 generic BLE app (e.g. nRF Connect) before the real app exists. Two BLE characteristics on the ICM:
 **Command** (app writes) and **Events** (ICM notifies).
+
+> **The complete, current command set is in [app_protocol.md](app_protocol.md)** (UUIDs, every
+> command and event, alerts, logs, firmware updates, and a binary **Data** characteristic for large
+> transfers). It supersedes the table below where they differ, e.g. `FOUND` now includes signal
+> strength, `FAIL` includes a reason, pairing has `PAIR START` / `PAIR CANCEL`, and `BACKUP` and
+> `LEFT,RIGHT` are not accepted yet.
 
 | Direction | Command | Meaning |
 |---|---|---|
@@ -102,5 +114,9 @@ To be confirmed before writing code:
 
 - **Replacing or moving an OTM:** how to clear an OTM's stored ICM (e.g. moving a working module to
   another trailer), and how to add one new OTM to an already paired trailer without redoing the rest.
+  - **Resolved:** [system_plan.md](system_plan.md) items 2, 5 and 6 (Add a device, `REMOVE`, OTM
+    pairing switch).
 - **Missing OTM:** the app can't know how many OTMs a trailer should have unless the user tells it, so
   an OTM that never shows up (bad wiring, dead board) isn't flagged.
+  - **Resolved:** the ICM knows its paired count (item 15) and raises `LAMPS_MISSING` when fewer
+    check in after power-up ([app_protocol.md](app_protocol.md) section 8).

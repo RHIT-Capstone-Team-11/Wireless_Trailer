@@ -1,7 +1,9 @@
 # System Plan
 
 Living plan for every operation the ICM (in-cab module) and OTMs (on-trailer modules) need.
-Fill in and update as decisions are made. Pairing details are in [pairing.md](pairing.md).
+Fill in and update as decisions are made. Pairing details are in [pairing.md](pairing.md). The exact
+app ↔ ICM Bluetooth format (commands, events, alerts, log and firmware transfers) is in
+[app_protocol.md](app_protocol.md).
 
 **Status key:** `DECIDED` agreed, ready to build · `PROPOSED` suggested, not yet agreed ·
 `OPEN` needs a decision or a test first.
@@ -67,13 +69,19 @@ Fill in and update as decisions are made. Pairing details are in [pairing.md](pa
 **Status:** DECIDED
 
 - **What:** see what's paired to an ICM.
-- **Plan:** app sends `LIST`; the ICM replies with one line per paired OTM:
-  `PAIRED <MAC> <SIGNALS> <online|offline> <label text>`.
+- **Plan:** app sends `LIST`; the ICM replies with the count first (`LIST <n>`), then one line per
+  paired OTM: `PAIRED <MAC> <SIGNALS> <ONLINE|OFFLINE> <label text>` (exact format in
+  [app_protocol.md](app_protocol.md)).
 - **BLE availability:** the ICM's Bluetooth is **always on** while the ICM has power, so the phone can
   connect any time (also needed for item 2 "Add a device", item 17 phone notifications and item 24
   diagnostics).
-  - BLE bonding (PIN or button press on first connection) so only the owner's phone can connect.
+  - BLE bonding so only the owner's phones can connect. **Decided 2026-12-01:** pressing SW3 opens a
+    30 s bonding window (no PIN; the phone shows its system "Pair" prompt). Up to 8 bonded phones; a
+    9th replaces the least recently used.
+  - **One phone connected at a time** (decided 2026-12-01), to keep radio time for ESP-NOW. The ICM
+    stops advertising while a phone is connected.
   - Slow BLE advertising while no phone is connected; ESP-NOW gets radio priority.
+  - The ICM advertises the trailer name and its factory MAC (the serial the app uses to recognize it).
 - **Test:** ESP-NOW and BLE share one radio. Measure lamp delay (ICM input change → OTM output) with
   and without a phone connected, and check for a noticeable performance downgrade.
 - **Related:** BLE adds ~10-20 mA; only matters if the ICM stays powered with the key off (item 21).
@@ -85,6 +93,10 @@ Fill in and update as decisions are made. Pairing details are in [pairing.md](pa
 - **Plan:** in the app, the user selects a paired OTM and edits its label or signals. The app sends
   `LABEL` for that OTM, which overwrites the old one. The ICM sends the new signal bits to the OTM,
   which saves them. If the OTM can't be reached, the ICM replies `FAIL` and the app shows "failed".
+- **Finding a paired lamp (decided 2026-12-01):** the app can make an already-paired OTM blink
+  (`FLASH`) so the user can tell which lamp it is. While blinking, the OTM ignores the truck's
+  signals, so the app asks "Is the truck parked?" first and shows a Stop button (`FLASH STOP`). The
+  blink also ends after 60 s or when the phone disconnects.
 
 ### 5. Removing or replacing an OTM
 **Status:** DECIDED
@@ -111,7 +123,8 @@ Fill in and update as decisions are made. Pairing details are in [pairing.md](pa
 - **What:** clear an ICM's OTM list (e.g. its trailer is retired and the ICM goes on another trailer).
 - **Plan:** the app has **Remove all devices**, behind a heavy confirmation (e.g. type to confirm).
   The ICM clears its whole OTM list and tells any reachable OTMs to forget it (they return to pairing
-  mode). No button reset on the ICM.
+  mode). No button reset on the ICM. Command: `REMOVE ALL`; the ICM reports per OTM whether it was
+  reached (`OK <MAC>` or `OK <MAC> NOT_REACHED`).
 - **Later:** removing bonded phones (lost phone, driver leaves). Possible approach: on an enterprise
   account, an admin can remove other users' phones/devices. To be planned later.
 
@@ -122,6 +135,8 @@ Fill in and update as decisions are made. Pairing details are in [pairing.md](pa
 - **Plan:** pairing mode ends when the user taps **Done** or **Cancel** in the app, when the phone
   disconnects, or after ~10 min with no activity (safety timeout). OTMs already saved stay paired;
   an OTM that was partway through isn't saved. BLE stays on.
+- **When an OTM is saved (decided 2026-12-01):** each OTM is saved as soon as the ICM replies
+  `OK <MAC>` to its `LABEL`, not at `DONE`. `DONE` and `PAIR CANCEL` only end pairing mode.
 
 ### 9. Two ICMs pairing near each other
 **Status:** DECIDED
@@ -166,6 +181,11 @@ Fill in and update as decisions are made. Pairing details are in [pairing.md](pa
   - The ICM sends an acknowledgment back immediately on receiving it. The OTM stops resending as soon
     as it hears the acknowledgment; otherwise it keeps resending until the supercap runs out.
   - The ICM sounds the unplugged alert and notifies the phone (item 17).
+  - **One alert, not one per OTM (decided 2026-12-01):** `UNPLUGGED` is raised once for the trailer
+    when every OTM still heard reports `POWER_LOST` within about 2 s of each other. If only **one**
+    OTM reports it while the others still have power (usually that OTM's wiring), the ICM raises an
+    urgent `LAMP_POWER_LOST` for that OTM instead. Link lost (item 11) is likewise one trailer-wide
+    alert.
 - **Test:** tune the gap between resends; confirm the supercap still covers enough resends.
 
 ### 13. One 12 V feed lost
@@ -201,6 +221,11 @@ Fill in and update as decisions are made. Pairing details are in [pairing.md](pa
 - **Alert (DECIDED), in two stages:**
   1. No status from an OTM for ~3 s: the ICM turns on an LED only.
   2. If it persists: warning beep and a phone notification naming the OTM by its label.
+- **App (decided 2026-12-01):** stage 1 is also sent to the app as an `INFO` alert (shown in the app,
+  no phone notification); stage 2 upgrades it to `WARNING`.
+- **Lamps missing at startup (decided 2026-12-01):** if fewer paired OTMs check in after power-up
+  than are paired, the ICM raises a trailer-level `LAMPS_MISSING` warning (e.g. `6/8`). Checked 10 s
+  after power-up.
 - **Decisions for later:** how long counts as "persists" (tune in testing); which LED.
 
 ### 16. OTM status reports
@@ -239,6 +264,8 @@ Fill in and update as decisions are made. Pairing details are in [pairing.md](pa
     the fault is still there.
 - **Silencing (DECIDED):** the driver can silence an alert early from the ICM button or the app.
   The LED stays on until the fault clears.
+  - From the app, alerts are silenced **one at a time** (decided 2026-12-01). The ICM owns all timing
+    (e.g. when a silenced critical alert returns).
   - The ICM button (SW3) is also used to bond a phone (item 3). Proposed: a press while an alert is
     sounding silences it; otherwise it starts phone bonding. To confirm when the button behavior is
     written up.
@@ -247,6 +274,9 @@ Fill in and update as decisions are made. Pairing details are in [pairing.md](pa
 - **Phone notifications (DECIDED):** the ICM also sends every alert to the connected phone over BLE,
   including OTM failure codes and the supercap `POWER_LOST` message. The buzzer still sounds whether
   or not a phone is connected.
+  - **Which alerts notify (decided 2026-12-01):** critical, urgent and warning send a phone
+    notification, also with the app in the background. Each user can mute warnings; critical and
+    urgent can't be muted. Full alert list: [app_protocol.md](app_protocol.md) section 8.
 
 ### 18. Turn-signal flashing and check pulses
 **Status:** DECIDED
@@ -325,6 +355,15 @@ Fill in and update as decisions are made. Pairing details are in [pairing.md](pa
      `esp-now` library has an update component that covers most of this.
   3. Each OTM verifies, switches slot, reboots, and rolls back if the new firmware doesn't start.
   4. Only while parked; check versions after (item 23); optionally signed firmware.
+- **App updates (decided 2026-12-01, in the first app release):**
+  - Admins upload releases (one ICM build, one OTM build) to the company cloud; phones download them.
+  - The user confirms the truck is parked (the ICM doesn't check).
+  - OTMs first, ICM last. The ICM retries each failed OTM 3 times; the app offers "Retry failed lamps".
+    The ICM isn't updated until every OTM has updated.
+  - SHA-256 check now; signing later.
+  - Format: [app_protocol.md](app_protocol.md) section 11.
+- **Flash layout needed:** 8 MB (ESP32-S3-WROOM-1U-N8), two OTA slots on both boards, space on the ICM
+  to hold an OTM build while relaying it, and the 1–2 MB log partition on OTMs (item 24).
 
 ### 23. Firmware version mismatch
 **Status:** DECIDED
@@ -336,6 +375,8 @@ Fill in and update as decisions are made. Pairing details are in [pairing.md](pa
   phone notification.
 - **Critical alarm behavior (DECIDED):** continuous until fixed. The driver can silence it from the
   button or app, but only for a few minutes; then it comes back, repeating until the firmware matches.
+- **Version format (decided 2026-12-01):** firmware versions are date based (`YYYY.MM.DD`); the
+  message format has its own protocol number, which is what the app and ICM compare.
 - **Decision for later:** length of the silenced period.
 
 ### 24. Diagnostics in the app
@@ -351,10 +392,19 @@ Fill in and update as decisions are made. Pairing details are in [pairing.md](pa
     about a week of 10 s status plus a long event history. Flash wear is negligible.
   - Written to flash in batches every few seconds; the supercap's energy stays reserved for
     `POWER_LOST`.
-  - Timestamps: the phone gives the ICM the real time over BLE; the ICM passes it to the OTMs in the
-    light packets.
+  - Timestamps (updated 2026-12-01): log entries use **trip number + seconds since ICM power-on**.
+    The ICM keeps a trip counter in NVS and sends the trip number and its time to the OTMs once at
+    startup; each OTM counts on its own after that, and an OTM that missed it asks again with a "need
+    time" flag in its status report. Light packets are unchanged. The phone gives the ICM the real
+    time (UTC) on every connect, so trips with a phone connected can be shown as real dates; others
+    show as "Trip 41, 12 min after start". (This replaces the earlier plan of sending the time in
+    the light packets.)
+  - Every log record is 16 bytes and numbered (about 7 days of 10 s status per MB).
 - **Download:** on request in the app, one OTM at a time: OTM → ICM over ESP-NOW (~4,000 packets per
   MB, ~10-30 s), then ICM → phone over BLE (~20 s-1 min). The app can view it and export as CSV.
+  - Decided 2026-12-01: the app downloads only records newer than the last download (the company
+    cloud remembers the last record per OTM), uploads them to the cloud, and can share a CSV from the
+    phone. Format: [app_protocol.md](app_protocol.md) section 10.
 
 ### 25. Security
 **Status:** DECIDED

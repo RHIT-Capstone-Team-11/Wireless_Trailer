@@ -19,7 +19,7 @@ typedef void (*vehicle_inputs_change_cb_t)(trailer_light_state_t new_state);
 esp_err_t vehicle_inputs_init(void);
 
 /**
-* @brief Read inpurs from vehicle
+* @brief Read inputs from vehicle
 */
 trailer_light_state_t vehicle_inputs_read(void);
 
