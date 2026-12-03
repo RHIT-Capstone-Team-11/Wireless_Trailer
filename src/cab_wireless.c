@@ -5,6 +5,7 @@
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_now.h"
+#include "esp_timer.h"
 
 #define CAB_MAX_PEERS    20U
 #define CAB_PEER_TIMEOUT_TICKS pdMS_TO_TICKS(3000)
@@ -25,8 +26,29 @@ static uint8_t s_sequence_id = 0U;
 static uint8_t s_pairing_token = 0U;
 
 static bool s_is_pairing = false;
+static esp_timer_handle_t s_pair_timer = NULL;
 static cab_peer_paired_cb_t s_pair_cb = NULL;
 static cab_status_cb_t s_status_cb = NULL;
+
+static void stop_pair_timer(void) {
+    if (s_pair_timer != NULL) {
+        /* ESP_ERR_INVALID_STATE only means the timer wasn't running. */
+        const esp_err_t err = esp_timer_stop(s_pair_timer);
+        if ((err != ESP_OK) && (err != ESP_ERR_INVALID_STATE)) {
+            ESP_LOGE(TAG, "Failed to stop pairing timer: %s", esp_err_to_name(err));
+        }
+    }
+}
+
+static void pair_timeout_cb(void *arg) {
+    (void)arg;
+    if (!s_is_pairing) {
+        return;
+    }
+
+    s_is_pairing = false;
+    ESP_LOGI(TAG, "Pairing mode timed out");
+}
 
 
 static void on_data_sent(const esp_now_send_info_t *tx_info, esp_now_send_status_t status) {
@@ -182,7 +204,7 @@ esp_err_t cab_wireless_init(void) {
         return ret;
     }
 
-    esp_wifi_set_channel(CAB_WIRELESS_WIFI_CHANNEL, WIFI_SECOND_CHAN_NONE);
+    ret = esp_wifi_set_channel(CAB_WIRELESS_WIFI_CHANNEL, WIFI_SECOND_CHAN_NONE);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "esp_wifi_set_channel failed: %s", esp_err_to_name(ret));
         return ret;
@@ -206,13 +228,46 @@ esp_err_t cab_wireless_init(void) {
         return ret;
     }
 
+    const esp_timer_create_args_t timer_args = {
+        .callback = pair_timeout_cb,
+        .arg = NULL,
+        .dispatch_method = ESP_TIMER_TASK,
+        .name = "cab_pair_timeout",
+        .skip_unhandled_events = true,
+    };
+    ret = esp_timer_create(&timer_args, &s_pair_timer);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "esp_timer_create failed: %s", esp_err_to_name(ret));
+        return ret;
+    }
+
     ESP_LOGI(TAG, "Cab wireless (ESP-NOW) initialized on channel %d", CAB_WIRELESS_WIFI_CHANNEL);
     return ESP_OK;
 
 }
 
 esp_err_t cab_wireless_start_pairing(uint32_t timeout_ms) {
+    if (s_is_pairing) {
+        ESP_LOGW(TAG, "Pairing mode already active");
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (s_pair_timer == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    stop_pair_timer();
     s_is_pairing = true;
+
+    if (timeout_ms > 0U) {
+        const uint64_t timeout_us = (uint64_t)timeout_ms * 1000ULL;
+        const esp_err_t ret = esp_timer_start_once(s_pair_timer, timeout_us);
+        if (ret != ESP_OK) {
+            s_is_pairing = false;
+            ESP_LOGE(TAG, "Failed to start pairing timeout timer: %s", esp_err_to_name(ret));
+            return ret;
+        }
+    }
+
     ESP_LOGI(TAG, "Started pairing mode for %lu ms", (unsigned long)timeout_ms);
     return ESP_OK;
 }

@@ -26,11 +26,9 @@ typedef void (*trailer_paired_cb_t)(const uint8_t *cab_mac);
 esp_err_t trailer_wireless_init(void);
 
 /**
-* @brief start listening to cab pairing requests
-*
-* @param timeout_ms time allocated to searching for cab
+* @brief Start broadcasting pairing requests to nearby ICMs until paired.
 */
-esp_err_t trailer_wireless_start_pairing(uint32_t timeout_ms);
+esp_err_t trailer_wireless_start_pairing(void);
 
 /**
 * @brief Is trailer pairing

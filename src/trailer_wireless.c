@@ -5,6 +5,7 @@
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_now.h"
+#include "esp_timer.h"
 
 #define TR_MAX_PEERS    1U
 #define TRAILER_PEER_TIMEOUT_TICKS pdMS_TO_TICKS(3000)
@@ -24,10 +25,42 @@ static uint8_t s_sequence_id = 0U;
 static uint8_t s_pairing_token = 0U;
 
 static bool s_is_pairing = false;
+static esp_timer_handle_t s_pair_timer = NULL;
 static trailer_paired_cb_t s_pair_cb = NULL;
 static trailer_light_cb_t s_light_cb = NULL;
 static trailer_light_state_t s_latest_light_state = { .raw = 0U };
 static bool s_has_light_state = false;
+
+static const uint8_t s_broadcast_mac[ESP_NOW_ETH_ALEN] = {
+    0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU
+};
+
+static void stop_pair_timer(void) {
+    if (s_pair_timer != NULL) {
+        /* ESP_ERR_INVALID_STATE only means the timer wasn't running. */
+        const esp_err_t err = esp_timer_stop(s_pair_timer);
+        if ((err != ESP_OK) && (err != ESP_ERR_INVALID_STATE)) {
+            ESP_LOGE(TAG, "Failed to stop pairing timer: %s", esp_err_to_name(err));
+        }
+    }
+}
+
+static void pair_timer_cb(void *arg) {
+    (void)arg;
+    if (!s_is_pairing) {
+        return;
+    }
+
+    trailer_payload_t payload;
+    (void)memset(&payload, 0, sizeof(payload));
+    payload.pair_info.trailer_index = 0U;
+    payload.pair_info.pairing_token = s_pairing_token;
+
+    const esp_err_t err = trailer_wireless_send_to(s_broadcast_mac, COMM_MSG_PAIR_REQ, &payload);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Pairing broadcast failed: %s", esp_err_to_name(err));
+    }
+}
 
 static void on_data_sent(const esp_now_send_info_t *tx_info, esp_now_send_status_t status) {
     // ESP-IDF 5.5 send callback passes tx info; the destination MAC is tx_info->des_addr
@@ -93,6 +126,7 @@ static void on_data_recv(const esp_now_recv_info_t *recv_info, const uint8_t *da
                 (void)trailer_wireless_send_to(src_mac, COMM_MSG_PAIR_ACK, &ack_payload);
                 
                 s_is_pairing = false;
+                stop_pair_timer();
                 if (s_pair_cb != NULL) {
                     s_pair_cb(src_mac);
                 }
@@ -124,7 +158,7 @@ static void on_data_recv(const esp_now_recv_info_t *recv_info, const uint8_t *da
         break;
 
         case COMM_MSG_LIGHT_DATA:
-            if ((s_peers[0].is_paired) && (memcmp(s_peers[0].mac, src_mac, ESP_NOW_ETH_ALEN))) {
+            if ((s_peers[0].is_paired) && !(memcmp(s_peers[0].mac, src_mac, ESP_NOW_ETH_ALEN))) {
                 s_peers[0].is_connected = true;
                 s_peers[0].last_seen_tick = xTaskGetTickCount();
                 s_latest_light_state = msg->payload.light_state;
@@ -168,7 +202,7 @@ esp_err_t trailer_wireless_init(void) {
     ret = esp_wifi_init(&cfg);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "esp_wifi_init failed: %s", esp_err_to_name(ret));
-    return ret;
+        return ret;
     }
 
     ret = esp_wifi_start();
@@ -177,7 +211,7 @@ esp_err_t trailer_wireless_init(void) {
         return ret;
     }
 
-    esp_wifi_set_channel(TRAILER_WIRELESS_WIFI_CHANNEL, WIFI_SECOND_CHAN_NONE);
+    ret = esp_wifi_set_channel(TRAILER_WIRELESS_WIFI_CHANNEL, WIFI_SECOND_CHAN_NONE);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "esp_wifi_set_channel failed: %s", esp_err_to_name(ret));
         return ret;
@@ -201,14 +235,59 @@ esp_err_t trailer_wireless_init(void) {
         return ret;
     }
 
+    esp_now_peer_info_t bcast_peer;
+    (void)memset(&bcast_peer, 0, sizeof(bcast_peer));
+    (void)memcpy(bcast_peer.peer_addr, s_broadcast_mac, ESP_NOW_ETH_ALEN);
+    bcast_peer.channel = TRAILER_WIRELESS_WIFI_CHANNEL;
+    bcast_peer.ifidx = WIFI_IF_STA;
+    bcast_peer.encrypt = false;
+
+    ret = esp_now_add_peer(&bcast_peer);
+    if ((ret != ESP_OK) && (ret != ESP_ERR_ESPNOW_EXIST)) {
+        ESP_LOGE(TAG, "Add broadcast peer failed: %s", esp_err_to_name(ret));
+        return ret;
+    }
+
+    const esp_timer_create_args_t timer_args = {
+        .callback = pair_timer_cb,
+        .arg = NULL,
+        .dispatch_method = ESP_TIMER_TASK,
+        .name = "otm_pair_bcast",
+        .skip_unhandled_events = true,
+    };
+    ret = esp_timer_create(&timer_args, &s_pair_timer);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "esp_timer_create failed: %s", esp_err_to_name(ret));
+        return ret;
+    }
+
     ESP_LOGI(TAG, "Trailer wireless (ESP-NOW) initialized on channel %d", TRAILER_WIRELESS_WIFI_CHANNEL);
     return ESP_OK;
 
 }
 
-esp_err_t trailer_wireless_start_pairing(uint32_t timeout_ms) {
+esp_err_t trailer_wireless_start_pairing(void) {
+    if (s_peers[0].is_paired) {
+        ESP_LOGI(TAG, "OTM is already paired with an ICM");
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (s_pair_timer == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    stop_pair_timer();
     s_is_pairing = true;
-    ESP_LOGI(TAG, "Started pairing mode for %lu ms", (unsigned long)timeout_ms);
+
+    const esp_err_t ret = esp_timer_start_periodic(s_pair_timer, PAIR_BROADCAST_PERIOD_US);
+    if (ret != ESP_OK) {
+        s_is_pairing = false;
+        ESP_LOGE(TAG, "Failed to start pairing timer: %s", esp_err_to_name(ret));
+        return ret;
+    }
+
+    pair_timer_cb(NULL);
+
+    ESP_LOGI(TAG, "Started pairing mode");
     return ESP_OK;
 }
 
@@ -225,9 +304,11 @@ esp_err_t trailer_wireless_unpair(void) {
     for (uint8_t i = 0U; i < s_peer_count; i++) {
         s_peers[i].is_paired = false;
         s_peers[i].is_connected = false;
-        esp_now_del_peer(s_peers[i].mac);
+        s_peer_count = 0;
+        // add clear NVS
+        ret = esp_now_del_peer(s_peers[i].mac);
     }
-    return ESP_OK;
+    return ret;
 }
 
 esp_err_t trailer_wireless_register_status_callback(trailer_light_cb_t cb) {
