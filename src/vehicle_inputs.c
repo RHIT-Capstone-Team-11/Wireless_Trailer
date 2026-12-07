@@ -55,7 +55,8 @@
 #define UNCALIBRATED_FULL_SCALE_MV  (3100U)
 #define ADC_RAW_MAX                 (4095U)
 
-#define SAMPLE_TASK_STACK_BYTES     (4096U)   /* ESP-IDF stack sizes are in bytes */
+#define SAMPLE_TASK_STACK_BYTES     (4096U)   /* ESP-IDF stack sizes are in bytes. Not measured
+                                                 yet: docs/tests/beta_tuning.md T4 */
 #define SAMPLE_TASK_PRIORITY        (10U)     /* above normal app tasks, below Wi-Fi */
 
 typedef struct {
@@ -207,6 +208,24 @@ static void sample_once(void)
     }
 }
 
+#ifdef VEHICLE_INPUTS_STACK_REPORT
+/* For sizing SAMPLE_TASK_STACK_BYTES (docs/tests/beta_tuning.md, T4). Logs the most stack this task
+ * has used, each time that reaches a new high. Off unless built with -DVEHICLE_INPUTS_STACK_REPORT;
+ * remove once the stack size is set from measurements. */
+static void report_stack_use(void)
+{
+    static UBaseType_t lowest_free = (UBaseType_t)SAMPLE_TASK_STACK_BYTES;
+    const UBaseType_t free_now = uxTaskGetStackHighWaterMark(NULL);   /* bytes on ESP-IDF */
+
+    if (free_now < lowest_free) {
+        lowest_free = free_now;
+        ESP_LOGI(TAG, "Stack: at most %u of %u bytes used",
+                 (unsigned int)(SAMPLE_TASK_STACK_BYTES - free_now),
+                 (unsigned int)SAMPLE_TASK_STACK_BYTES);
+    }
+}
+#endif
+
 static void sample_task(void *arg)
 {
     (void)arg;
@@ -215,6 +234,9 @@ static void sample_task(void *arg)
         /* Clear all pending wakeups: if a sample ever runs long, skip ahead instead of catching up. */
         (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         sample_once();
+#ifdef VEHICLE_INPUTS_STACK_REPORT
+        report_stack_use();
+#endif
     }
 }
 

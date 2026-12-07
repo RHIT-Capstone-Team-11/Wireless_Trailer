@@ -112,4 +112,4 @@ Pass:
 
 | Date | Board | Tester | Automated (pass/fail) | PSU sweep (pass/fail) | ON / OFF measured | Notes |
 |---|---|---|---|---|---|---|
-| | ESP32-S3 | | | | | |
+| 2026-12-07 | ESP32-S3 dev board (COM3) | rhit-christdn | Pass (14/14) | Pass | PSU display at the switch points within the limits (ON 7 V ± 0.4, OFF 3 V ± 0.3), per tester. Logged ON 7038–7101 mV, OFF 2959–2998 mV (slow sweeps) | `pio test -e icm_test`, jumpers GPIO11→5, 12→3, 13→4. First run on hardware. PSU sweep: reference was the PSU's own display (no DMM). ON only above 7 V and OFF only below 3 V on every crossing, no chatter in the 3–7 V band, no flicker, channels within ~1 % (RUNNING ~0.8 % high), 154 s with no restarts. Not checked: `no ADC calibration` warning at boot (start of log was cut off). |
