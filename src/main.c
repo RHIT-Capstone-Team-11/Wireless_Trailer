@@ -1,22 +1,22 @@
 #include <stdio.h>
 #include "esp_log.h"
+#include "esp_system.h"          // esp_restart
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"       // vTaskDelay
 #include "nvs_flash.h"
 #include "app_config.h"
 
 #if defined(ROLE_ICM)
-#include "esp_system.h"          // esp_restart
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"       // vTaskDelay
 #include "cab_wireless.h"
 #include "vehicle_inputs.h"
-
-// If a required module fails to start, wait this long (so the error can be read on the serial
-// monitor), then restart the ICM to retry.
-#define ICM_INIT_RESTART_DELAY_MS   (5000U)
 #elif defined(ROLE_OTM)
 #include "trailer_wireless.h"
 #include "light_outputs.h"
 #endif
+
+// If a required module fails to start, wait this long (so the error can be read on the serial
+// monitor), then restart to retry.
+#define INIT_RESTART_DELAY_MS   (5000U)
 
 // Unit tests (pio test -e otm_test / icm_test) provide their own app_main, so this one is left out
 // of test builds. UNIT_TEST is set only in [env:otm_test] and [env:icm_test] in platformio.ini.
@@ -24,18 +24,17 @@
 
 static const char *TAG = "MAIN"; // used in labeling messages
 
-#if defined(ROLE_ICM)
-// An ICM that can't start a required module can't do its job: log, wait, then restart to retry.
+// A board that can't start a required module can't do its job: log, wait, then restart to retry.
+// (ICM decided 2026-12-02, OTM 2026-12-08: system_plan item 10.)
 static void restart_if_failed(const char *module, esp_err_t err)
 {
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "%s failed to start (%s). Restarting in %u ms.",
-                 module, esp_err_to_name(err), (unsigned int)ICM_INIT_RESTART_DELAY_MS);
-        vTaskDelay(pdMS_TO_TICKS(ICM_INIT_RESTART_DELAY_MS));
+                 module, esp_err_to_name(err), (unsigned int)INIT_RESTART_DELAY_MS);
+        vTaskDelay(pdMS_TO_TICKS(INIT_RESTART_DELAY_MS));
         esp_restart();
     }
 }
-#endif
 
 void app_main(void)
 {
@@ -51,8 +50,19 @@ void app_main(void)
     ESP_ERROR_CHECK(status);
     ESP_LOGI(TAG, "NVS initialized successfully.");
 
+    // Saved settings (pairing, keys, name, trip): loaded into RAM once, before anything uses them.
+    restart_if_failed("App config", app_config_init());
+
     #if defined(ROLE_ICM)
         ESP_LOGI(TAG, "Role: ICM Initializing.");
+        // New trip number for this power-up (log times, replay check). Lights work without it, so a
+        // failure is only logged.
+        uint32_t trip = 0U;
+        if (app_config_start_trip(&trip) == ESP_OK) {
+            ESP_LOGI(TAG, "Trip %lu", (unsigned long)trip);
+        } else {
+            ESP_LOGW(TAG, "Trip number not saved; this trip's log times can't be told apart.");
+        }
         restart_if_failed("Cab wireless (ESP-NOW)", cab_wireless_init());
         restart_if_failed("Vehicle inputs", vehicle_inputs_init());
     #elif defined(ROLE_OTM)

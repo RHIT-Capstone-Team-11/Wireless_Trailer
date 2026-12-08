@@ -22,6 +22,7 @@ Groups:
 - [C. Power loss and startup](#c-power-loss-and-startup) (T14–T16)
 - [D. OTM lamp faults](#d-otm-lamp-faults) (T17)
 - [E. BLE and app](#e-ble-and-app) (T18–T22)
+- [G. Security](#g-security) (T23)
 - [F. Decided by feel: check with a driver](#f-decided-by-feel-check-with-a-driver)
 - [Not on this list](#not-on-this-list-already-have-a-source)
 
@@ -260,6 +261,28 @@ before testing.
 - **Where:** [system_plan.md item 17](../system_plan.md#17-driver-alerts) ("a few minutes")
 - **Test:** check with the client and a driver what is acceptable for a version-mismatch alarm.
 - **Decides:** how long a silenced critical alert stays quiet before it returns.
+- **Result:**
+
+---
+
+## G. Security
+
+### T23. Cost of signed light packets with `(trip, count)`
+
+- **Where:** [system_plan.md item 25](../system_plan.md#25-security) (decided 2026-12-08: one key per
+  trailer, replay protection by trip number + packet count)
+- **Why it's measured:** the decision assumed signing is small next to the 50 ms packet period and
+  that the trip number adds only a few bytes. Neither has been measured.
+- **Test:**
+  - Time signing on the ICM and checking on an OTM with `esp_timer_get_time()` around each call, over a
+    few thousand packets; record the average and the worst case.
+  - Record the light packet's size with and without the signature and `(trip, count)`.
+  - During T7, compare light-packet loss with signing on and off.
+  - Check the OTM's one NVS write per trip happens at startup, not while driving.
+  - Time the ECDH key exchange at pairing on both sides (key-pair generation and shared-secret
+    calculation, decided 2026-12-08) and check pairing one lamp still feels quick in the app.
+- **Decides:** nothing changes if the cost is small; write the measured numbers into system_plan
+  item 25 to complete the decision record. If it's not small, revisit the signature length or method.
 - **Result:**
 
 ---
