@@ -107,8 +107,26 @@ To be confirmed before writing code:
 - `include/app_config.h` / `src/app_config.c`
   - Replace the single `trailer_light_assignment_t` value with the signal bitmask.
   - Store the paired ICM MAC (OTM), and the OTM list with labels and signal bits (ICM).
+  - **Built 2026-12-08** (storage only; see the header for the full API):
+    - ICM: `app_config_add_lamp()` (pairing, at `LABEL`'s `OK`), `app_config_edit_lamp()` (`LABEL`
+      outside pairing), `app_config_find_lamp()` / `app_config_get_lamp()` / `app_config_lamp_count()`,
+      `app_config_remove_lamp()` / `app_config_remove_all_lamps()`, key-pending flags, trailer key, name
+      and trip number.
+    - OTM: `app_config_save_pairing()` (one write at `LABEL`'s `OK`), `app_config_set_signal_mask()`
+      (`LABEL` edits; updates the saved pairing), ICM MAC, link key, trailer key, last trip,
+      `app_config_clear_pairing()` (`REMOVE` or the pairing switch).
+    - Validators shared with the Bluetooth module: `app_config_label_is_valid()`,
+      `app_config_name_is_valid()`, `app_config_signals_are_valid()` (app_protocol.md 5.3, 5.4).
 - ICM: BLE link to the app, always on, with bonding. ESP-NOW keeps running alongside it.
 - `include/trailer_wireless.h`: OTM pairing mode when NVS has no ICM MAC; flash command handling.
+- **Security at pairing (decided 2026-12-08, details in
+  [system_plan.md item 25](system_plan.md#25-security)):**
+  - The pairing broadcast and the ICM's reply each carry an ECDH public key and a nonce; both sides
+    derive the lamp's ESP-NOW link key (LMK) from them and switch to encrypted one-to-one packets.
+  - At `LABEL`'s `OK`, the ICM sends the trailer signing key, trip number and signal bits over that
+    encrypted link.
+  - `app_config` stores: ICM: per-lamp LMK and `key_pending` flag, trailer signing key; OTM: ICM MAC,
+    LMK, trailer signing key, newest trip seen.
 
 ## Open questions
 

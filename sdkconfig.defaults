@@ -1,0 +1,8 @@
+# ESP-IDF settings every build environment starts from (ICM, OTM and their tests).
+# PlatformIO generates sdkconfig.<env> from this file the first time an environment builds; delete
+# the generated file to pick up changes made here.
+
+# 8 MB flash (ESP32-S3-WROOM-1U-N8) with a custom partition table: docs/system_plan.md item 22.
+# The table file for each role is set by board_build.partitions in platformio.ini.
+CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
+CONFIG_PARTITION_TABLE_CUSTOM=y

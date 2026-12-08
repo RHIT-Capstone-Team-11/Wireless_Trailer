@@ -157,6 +157,10 @@ app ↔ ICM Bluetooth format (commands, events, alerts, log and firmware transfe
   that every OTM hears, immediately when any signal changes, plus a repeat every **50 ms** (20 packets
   per second, the rate used in testing). The OTM only acts on packets from its saved ICM MAC.
 - **Note:** ESP-NOW's built-in encryption doesn't work on broadcast packets (see item 25).
+- **A required module fails to start (ICM decided 2026-12-02, OTM decided 2026-12-08):** log the
+  error, wait 5 s so it can be read on the serial monitor, then restart to retry (`restart_if_failed()`
+  in `main.c`). Saved settings (`app_config_init()`) count as required on both boards. The ICM's trip
+  number is not: if it can't be saved, that's logged and the lights still work.
 
 ### 11. Link lost
 **Status:** DECIDED
@@ -364,6 +368,31 @@ app ↔ ICM Bluetooth format (commands, events, alerts, log and firmware transfe
   - Format: [app_protocol.md](app_protocol.md) section 11.
 - **Flash layout needed:** 8 MB (ESP32-S3-WROOM-1U-N8), two OTA slots on both boards, space on the ICM
   to hold an OTM build while relaying it, and the 1–2 MB log partition on OTMs (item 24).
+- **Flash layout (decided 2026-12-08):** written once over USB; it can't be changed safely by a
+  wireless update (the partition table has a single copy, so a power cut while rewriting it leaves the
+  board unable to boot), so it must be final before boards ship.
+
+  | Section | Offset | Size | ICM | OTM |
+  |---|---|---|---|---|
+  | bootloader + partition table | 0x0 | 36 KB | yes | yes |
+  | `nvs` (settings, `app_config`, BLE bonds) | 0x9000 | **64 KB** | yes | yes |
+  | `otadata` (which slot boots) | 0x19000 | 8 KB | yes | yes |
+  | `phy_init` (radio calibration) | 0x1B000 | 4 KB | yes | yes |
+  | (unused: app slots must start on a 64 KB boundary) | 0x1C000 | 16 KB | | |
+  | `ota_0` (firmware slot A) | 0x20000 | **2 MB** | yes | yes |
+  | `ota_1` (firmware slot B) | 0x220000 | **2 MB** | yes | yes |
+  | `lamp_update` (holds a lamp update while relaying it) | 0x420000 | **2 MB** | yes | |
+  | `lamp_log` (item 24; not needed for the MVP) | 0x420000 | **2 MB** | | yes |
+  | `spare` (reserved, unused; future features find it by name) | 0x620000 | **~1.88 MB** | yes | yes |
+
+  - Slot size: 2 MB lets firmware grow to ~2.7× today's ICM build (0.74 MB before Bluetooth and
+    crypto), and the ICM's holding area matches a lamp slot, so any lamp update fits.
+  - One partition table file per role (`partitions_icm.csv`, `partitions_otm.csv`), so section names
+    say what they hold. The two must keep the same offsets for every shared section.
+  - Set through a committed `sdkconfig.defaults` (8 MB flash, custom partition table) so every build
+    environment uses it. Until then, builds use ESP-IDF's default 2 MB single-slot layout (1 MB for
+    firmware, no update slots), which is what the "Flash memory size mismatch" build warning is about.
+  - The dev board has 16 MB flash (read 2026-12-08), so the 8 MB layout runs on it unchanged.
 
 ### 23. Firmware version mismatch
 **Status:** DECIDED
@@ -377,6 +406,10 @@ app ↔ ICM Bluetooth format (commands, events, alerts, log and firmware transfe
   button or app, but only for a few minutes; then it comes back, repeating until the firmware matches.
 - **Version format (decided 2026-12-01):** firmware versions are date based (`YYYY.MM.DD`); the
   message format has its own protocol number, which is what the app and ICM compare.
+- **Where it's set (decided 2026-12-08):** `FIRMWARE_VERSION` in `include/firmware_version.h`, shared
+  by the ICM and OTM builds and read through `app_config_get_firmware_version()`. Changed by hand at
+  each release, never generated from the build date (boards built on different days would otherwise
+  raise this alarm with identical code).
 - **Decision for later:** length of the silenced period.
 
 ### 24. Diagnostics in the app
@@ -400,6 +433,9 @@ app ↔ ICM Bluetooth format (commands, events, alerts, log and firmware transfe
     show as "Trip 41, 12 min after start". (This replaces the earlier plan of sending the time in
     the light packets.)
   - Every log record is 16 bytes and numbered (about 7 days of 10 s status per MB).
+  - **Code location (decided 2026-12-08):** an OTM-only module, `lamp_log.c/.h`, writing to the log
+    partition. **Not required for the MVP**; the flash layout still reserves its partition (item 22) so
+    it can be added later without re-partitioning.
 - **Download:** on request in the app, one OTM at a time: OTM → ICM over ESP-NOW (~4,000 packets per
   MB, ~10-30 s), then ICM → phone over BLE (~20 s-1 min). The app can view it and export as CSV.
   - Decided 2026-12-01: the app downloads only records newer than the last download (the company
@@ -420,6 +456,54 @@ app ↔ ICM Bluetooth format (commands, events, alerts, log and firmware transfe
 - **OTM → ICM packets (status, `POWER_LOST`, logs):** sent one-to-one, so they use ESP-NOW's built-in
   encryption. ESP-NOW supports up to 17 encrypted peers when configured, enough for 16 OTMs.
 - **Decision for later:** key handling when an OTM is removed or re-paired (new key per pairing).
+  - **Decided 2026-12-08: one signing key per trailer.** Every OTM on the trailer holds the same key, so
+    each light packet carries one signature. The ICM and each OTM keep the key in NVS (`app_config`).
+  - **Decided 2026-12-08: new key when an OTM is removed.** On `REMOVE` / `REMOVE ALL`, the ICM makes
+    a new trailer key and sends it one-to-one (ESP-NOW encryption) to every remaining OTM, so a removed
+    OTM, including one that was `NOT_REACHED`, can no longer make or accept valid light packets.
+  - **Decided 2026-12-08: a lamp that misses the new key gets it when it checks in.** The ICM marks
+    each OTM that hasn't confirmed the new key (saved in NVS, so it survives a power cycle) and sends
+    the key as soon as that OTM's next status report arrives. Status reports stay trusted because they
+    use ESP-NOW's one-to-one encryption. Until it has the new key, that OTM ignores light packets and
+    treats the link as lost (item 11: holds its last state; the ICM alerts as usual).
+- **Replay counter across power cycles (decided 2026-12-08): trip number + packet count.**
+  - Each signed light packet carries `(trip, count)`: the ICM's trip counter (item 24, +1 at each
+    power-up, already in NVS) and a packet count that restarts at each power-up.
+  - An OTM accepts a packet only if its `(trip, count)` is newer than the last one it accepted. It saves
+    the newest trip it has seen in NVS (one write per trip), so packets recorded on an earlier trip are
+    rejected after a power cycle.
+  - Chosen over saving the packet counter itself because it adds no flash writes while driving (flash
+    writes briefly pause code on both cores) and has the same per-packet cost.
+  - **To measure on the beta:** signing/checking time and packet size
+    ([tests/beta_tuning.md](tests/beta_tuning.md) T23). Write the results here to complete the decision
+    record.
+- **First link key at pairing (decided 2026-12-08): ECDH key exchange.**
+  - ESP-NOW's one-to-one encryption needs a shared per-peer key (LMK) before the first encrypted
+    packet. A new OTM and the ICM agree on it with ECDH: each makes a fresh random key pair, they swap
+    public keys in the open (OTM in its pairing broadcast, ICM in its reply), and each computes the same
+    shared secret, which nobody listening can compute.
+  - LMK = HKDF-SHA256(shared secret, both nonces, context including both MACs), 16 bytes. Both sides
+    save it in NVS (`app_config`); the ECDH private keys are erased after pairing.
+  - Over the new encrypted link the ICM sends the trailer signing key, trip number and signal bits (at
+    `LABEL`'s `OK`); the OTM's encrypted acknowledgment confirms both derived the same key.
+  - Random numbers from `esp_random()` (true random while Wi-Fi is on, which ESP-NOW requires).
+  - **Man-in-the-middle (accepted risk):** plain ECDH doesn't prove who sent a public key, so a device
+    actively transmitting during pairing could sit between the ICM and an OTM. Accepted because it needs
+    an active attacker during the few minutes of pairing, and `FLASH` makes the user confirm the right
+    physical lamp responds. Stronger options if this changes: a confirmation code, or a factory key per
+    OTM with a QR code scanned by the app.
+  - **Decision for later:** the curve (X25519 or P-256, both in ESP-IDF's mbedtls). Suggested: X25519
+    (32-byte public keys).
+- **Code location (decided 2026-12-08):** key generation, ECDH, light-packet signing and checking live
+  in a shared module, `link_security.c/.h`, called by `cab_wireless` (ICM) and `trailer_wireless`
+  (OTM). `app_config` only stores the keys.
+- **Key sizes (proposed 2026-12-08, open to confirm):**
+  - **Link key (LMK): 16 bytes.** One per lamp, from the ECDH exchange; encrypts the one-to-one
+    packets between the ICM and that lamp. Fixed by ESP-NOW (`ESP_NOW_KEY_LEN`), so not configurable.
+  - **Trailer signing key: 32 bytes.** One per trailer; signs the broadcast light packets (HMAC-SHA256,
+    whose natural key size is 32 bytes). Kept as one named constant so it can be changed in one place.
+  - **To measure on the beta:** key-exchange time at pairing ([tests/beta_tuning.md](tests/beta_tuning.md)
+    T23).
 
 ### 26. Radio channel
 **Status:** DECIDED
