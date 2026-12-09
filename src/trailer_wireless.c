@@ -1,4 +1,5 @@
 #include "trailer_wireless.h"
+#include "light_outputs.c"
 #include <string.h>
 #include "esp_wifi.h"
 #include "esp_netif.h"
@@ -30,6 +31,9 @@ static trailer_paired_cb_t s_pair_cb = NULL;
 static trailer_light_cb_t s_light_cb = NULL;
 static trailer_light_state_t s_latest_light_state = { .raw = 0U };
 static bool s_has_light_state = false;
+
+static uint8_t s_peers_temp[TR_MAX_PEERS][ESP_NOW_ETH_ALEN];
+static uint8_t s_temp_peer_count = 0U;
 
 static const uint8_t s_broadcast_mac[ESP_NOW_ETH_ALEN] = {
     0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU
@@ -93,26 +97,18 @@ static void on_data_recv(const esp_now_recv_info_t *recv_info, const uint8_t *da
 
     const uint8_t *src_mac = recv_info->src_addr;
 
+    const bool from_paired_icm =
+        (s_peers[0].is_paired) && (memcmp(s_peers[0].mac, src_mac, ESP_NOW_ETH_ALEN) == 0);
+    const bool from_temp_icm =
+        (s_temp_peer_count > 0U) && (memcmp(s_peers_temp[0], src_mac, ESP_NOW_ETH_ALEN) == 0);
+
+    if (!s_is_pairing && !from_paired_icm && !from_temp_icm) {
+        return;
+    }
+
     switch (msg->msg_type) {
-        case COMM_MSG_PAIR_REQ:
-            if (s_is_pairing) {
-                ESP_LOGI(TAG, "Pair request recieved from %02X:%02X:%02X:%02X:%02X:%02X", src_mac[0], src_mac[1], src_mac[2], src_mac[3], src_mac[4], src_mac[5]);
-                (void)trailer_wireless_set_cab(src_mac);
-               
-                trailer_payload_t resp_payload;
-                (void)memset(&resp_payload, 0, sizeof(resp_payload));
-                resp_payload.pair_info.trailer_index = msg->payload.pair_info.trailer_index;
-                resp_payload.pair_info.pairing_token = msg->payload.pair_info.pairing_token;
 
-                (void)trailer_wireless_send_to(src_mac, COMM_MSG_PAIR_RESP, &resp_payload);
-               
-                if (s_pair_cb != NULL) {
-                    s_pair_cb(src_mac);
-                }
-            }
-        break;
-
-        case COMM_MSG_PAIR_RESP:
+        case COMM_MSG_PAIR_RESP: // From ICM
             if (s_is_pairing) {
                 ESP_LOGI(TAG, "Pair response received from %02X:%02X:%02X:%02X:%02X:%02X", src_mac[0], src_mac[1], src_mac[2], src_mac[3], src_mac[4], src_mac[5]);
                 
@@ -157,6 +153,10 @@ static void on_data_recv(const esp_now_recv_info_t *recv_info, const uint8_t *da
 
         break;
 
+        case COMM_MSG_PAIR_TEMP: 
+            s_peers_temp[0] = src_mac;
+        break; 
+
         case COMM_MSG_LIGHT_DATA:
             if ((s_peers[0].is_paired) && !(memcmp(s_peers[0].mac, src_mac, ESP_NOW_ETH_ALEN))) {
                 s_peers[0].is_connected = true;
@@ -170,10 +170,21 @@ static void on_data_recv(const esp_now_recv_info_t *recv_info, const uint8_t *da
             }
         break;
 
-        // OTM shouldn't receive telemtry
-        // case COMM_MSG_TELEMTRY:
+        case COMM_MSG_FLASH:
+            const esp_err_t err = light_outputs_identify_start();
+            if (err != ESP_OK) {
+                ESP_LOGW(TAG, "Identify start failed: %s", esp_err_to_name(err));
+            }
 
-        // break;
+        break;
+
+        case COMM_MSG_FLASH_STOP:
+            const esp_err_t err = light_outputs_identify_stop();
+            if (err != ESP_OK) {
+                ESP_LOGW(TAG, "Identify stop failed: %s", esp_err_to_name(err));
+            }
+
+        break;
 
         default:
         ESP_LOGW(TAG, "Unkown message type: 0x%02X", msg->msg_type);

@@ -6,6 +6,7 @@
 #include "esp_log.h"
 #include "esp_now.h"
 #include "esp_timer.h"
+#include "icm_ble.h"
 
 #define CAB_MAX_PEERS    20U
 #define CAB_PEER_TIMEOUT_TICKS pdMS_TO_TICKS(3000)
@@ -29,6 +30,9 @@ static bool s_is_pairing = false;
 static esp_timer_handle_t s_pair_timer = NULL;
 static cab_peer_paired_cb_t s_pair_cb = NULL;
 static cab_status_cb_t s_status_cb = NULL;
+
+static uint8_t s_peers_temp[CAB_MAX_PEERS][ESP_NOW_ETH_ALEN];
+static uint8_t s_temp_peer_count = 0U;
 
 static void stop_pair_timer(void) {
     if (s_pair_timer != NULL) {
@@ -71,7 +75,7 @@ static void on_data_sent(const esp_now_send_info_t *tx_info, esp_now_send_status
 
 static void on_data_recv(const esp_now_recv_info_t *recv_info, const uint8_t *data, int data_len) {
     if ((recv_info == NULL) || (data == NULL) || (data_len != (int)sizeof(trailer_message_t))) {
-        // add err send
+        ESP_LOGW(TAG, "Recieved invalid message");
         return;
     }
 
@@ -83,41 +87,29 @@ static void on_data_recv(const esp_now_recv_info_t *recv_info, const uint8_t *da
 
     const uint8_t *src_mac = recv_info->src_addr;
 
+    bool in_temp = false;
+
     switch (msg->msg_type) {
-        case COMM_MSG_PAIR_REQ:
+
+        case COMM_MSG_PAIR_REQ: //From OTM
             if (s_is_pairing) {
                 ESP_LOGI(TAG, "Pair request recieved from %02X:%02X:%02X:%02X:%02X:%02X", src_mac[0], src_mac[1], src_mac[2], src_mac[3], src_mac[4], src_mac[5]);
-                (void)cab_wireless_add_peer(src_mac);
                
-                trailer_payload_t resp_payload;
-                (void)memset(&resp_payload, 0, sizeof(resp_payload));
-                resp_payload.pair_info.trailer_index = msg->payload.pair_info.trailer_index;
-                resp_payload.pair_info.pairing_token = msg->payload.pair_info.pairing_token;
-
-                (void)cab_wireless_send_to(src_mac, COMM_MSG_PAIR_RESP, &resp_payload);
-               
-                if (s_pair_cb != NULL) {
-                    s_pair_cb(src_mac, msg->payload.pair_info.trailer_index);
+                if (s_temp_peer_count == 0) {
+                    s_peers_temp[0] = src_mac;
+                    s_temp_peer_count++;
                 }
-            }
-            break;
-
-        case COMM_MSG_PAIR_RESP:
-            if (s_is_pairing) {
-                ESP_LOGI(TAG, "Pair response received from %02X:%02X:%02X:%02X:%02X:%02X", src_mac[0], src_mac[1], src_mac[2], src_mac[3], src_mac[4], src_mac[5]);
-                
-                (void)cab_wireless_add_peer(src_mac);
-                
-                trailer_payload_t ack_payload;
-                (void)memset(&ack_payload, 0, sizeof(ack_payload));
-                ack_payload.pair_info.trailer_index = msg->payload.pair_info.trailer_index;
-                ack_payload.pair_info.pairing_token = msg->payload.pair_info.pairing_token;
-
-                (void)cab_wireless_send_to(src_mac, COMM_MSG_PAIR_ACK, &ack_payload);
-
-                s_is_pairing = false;
-                if (s_pair_cb != NULL) {
-                    s_pair_cb(src_mac, msg->payload.pair_info.trailer_index);
+                else {
+                    for (uint8_t i = 0U; i < s_temp_peer_count; i++) {
+                        if (memcmp(s_peers_temp[i], src_mac, ESP_NOW_ETH_ALEN) == 0) { // if in list
+                            in_temp = true;
+                            break;
+                        }
+                    }
+                    if (!in_temp) {
+                        s_peers_temp[s_temp_peer_count];
+                        s_temp_peer_count++;
+                    }
                 }
             }
             break;
@@ -145,11 +137,6 @@ static void on_data_recv(const esp_now_recv_info_t *recv_info, const uint8_t *da
             }
             break;
 
-            // ICM shouldn't recieve light commands
-        // case COMM_MSG_LIGHT_DATA:
-        //     //IMPLIMENT
-        //     break;
-
         case COMM_MSG_TELEMTRY:
             for (uint8_t i = 0U; i < s_peer_count; i++) {
                 if (memcmp(s_peers[i].mac, src_mac, ESP_NOW_ETH_ALEN) == 0) {
@@ -168,11 +155,55 @@ static void on_data_recv(const esp_now_recv_info_t *recv_info, const uint8_t *da
             }
         break;
 
+        case COMM_MSG_PAIR_INFO: // recv OTM info from app containing label and signal type
+            // send to OTM label and signal type
+            // On OTM side treat this like a pair response meaning to add ICM to peer list
+            // Same for ICM. Save OTM to peer list
+
+            esp_now_add_peer()
+        break;
+
+        case COMM_MSG_FLASH: // recv command from App to flash specific OTM
+            trailer_payload_t flash_payload;
+            (void)memset(&flash_payload, 0, sizeof(flash_payload));
+            flash_payload.pair_info.trailer_index = msg->payload.pair_info.trailer_index;
+            flash_payload.pair_info.pairing_token = msg->payload.pair_info.pairing_token;
+            flash_payload.flash = true;
+
+            // target_mac is gotten via BLE between App and ICM
+            (void)cab_wireless_send_to(target_mac, COMM_MSG_FLASH, &flash_payload);
+        break;
+
+        case COMM_MSG_FLASH_STOP:
+            trailer_payload_t flash_stop_payload;
+            (void)memset(&flash_payload, 0, sizeof(flash_stop_payload));
+            flash_stop_payload.pair_info.trailer_index = msg->payload.pair_info.trailer_index;
+            flash_stop_payload.pair_info.pairing_token = msg->payload.pair_info.pairing_token;
+            flash_payload.flash = false;
+
+            // target_mac is gotten via BLE between App and ICM
+            (void)cab_wireless_send_to(target_mac, COMM_MSG_FLASH_STOP, &flash_stop_payload);
+        break;
+
         default:
             ESP_LOGW(TAG, "Unknown message type: 0x%02X", msg->msg_type);
             break;
 
     }
+}
+
+static void on_ble_cmd_recv(const char *cmd, uint16_t len) {
+    if (cmd == NULL) {
+        return;
+    }
+
+    ESP_LOGI(TAG, "Dispatching BLE command (%u bytes): %s", (unsigned int)len, cmd);
+
+    /*
+     * TODO: parse ASCII commands per docs/app_protocol.md (e.g. VERSION, PAIR START,
+     * FLASH <MAC>, FLASH STOP, LABEL <MAC> <SIGNALS> <label>, DONE), call
+     * cab_wireless_send_to(...) for OTM actions, and reply via icm_ble_send_event(...).
+     */
 }
 
 esp_err_t cab_wireless_init(void) {
@@ -235,9 +266,22 @@ esp_err_t cab_wireless_init(void) {
         .name = "cab_pair_timeout",
         .skip_unhandled_events = true,
     };
+
     ret = esp_timer_create(&timer_args, &s_pair_timer);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "esp_timer_create failed: %s", esp_err_to_name(ret));
+        return ret;
+    }
+
+    ret = icm_ble_register_cmd_cb(on_ble_cmd_recv);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "icm_ble_register_cmd_cb failed: %s", esp_err_to_name(ret));
+        return ret;
+    }
+
+    ret = icm_ble_init();
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "icm_ble_init failed: %s", esp_err_to_name(ret));
         return ret;
     }
 

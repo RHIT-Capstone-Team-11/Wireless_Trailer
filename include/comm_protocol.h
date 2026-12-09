@@ -36,6 +36,10 @@ typedef union {
         uint16_t battery_mv; //backup battery voltage
     } telemetry;
 
+    struct {
+        bool enable;
+    } flash;
+
     uint8_t raw[4];
 } trailer_payload_t;
 
@@ -43,8 +47,12 @@ typedef enum {
     COMM_MSG_PAIR_REQ =     0x01,   // pairing request message
     COMM_MSG_PAIR_RESP =    0x02,   // connect and send MAC to join peer list
     COMM_MSG_PAIR_ACK =     0x03,   // handshake
+    COMM_MSG_PAIR_INFO =    0X04,   // OTM info set from app comunicated to ICM which relays to OTM
+    COMM_MSG_PAIR_TEMP =    0X05,   // ICM tells OTM that it is on temp list so it can stop pairing
     COMM_MSG_LIGHT_DATA =   0x10,   // light commands
     COMM_MSG_TELEMTRY =     0x20,   // light status
+    COMM_MSG_FLASH =        0x30,   // message from app to ICM that tells the ICM to forward a flash command to OTM
+    COMM_MSG_FLASH_STOP =   0X40,   // message from app to ICM telling it to forward a message to stop flashing OTM
 } comm_msg_type_t;
 
 /*
