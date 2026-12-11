@@ -1,5 +1,5 @@
 #include "trailer_wireless.h"
-#include "light_outputs.c"
+#include "light_outputs.h"
 #include <string.h>
 #include "esp_wifi.h"
 #include "esp_netif.h"
@@ -10,7 +10,7 @@
 
 #define TR_MAX_PEERS    1U
 #define TRAILER_PEER_TIMEOUT_TICKS pdMS_TO_TICKS(3000)
-
+#define PAIR_BROADCAST_PERIOD_US    (500000ULL)  // 500ms
 static const char *TAG = "TRAILER_WIRELESS";
 
 typedef struct {
@@ -108,7 +108,7 @@ static void on_data_recv(const esp_now_recv_info_t *recv_info, const uint8_t *da
 
     switch (msg->msg_type) {
 
-        case COMM_MSG_PAIR_RESP: // From ICM
+        case COMM_MSG_PAIR_RESP: { // From ICM
             if (s_is_pairing) {
                 ESP_LOGI(TAG, "Pair response received from %02X:%02X:%02X:%02X:%02X:%02X", src_mac[0], src_mac[1], src_mac[2], src_mac[3], src_mac[4], src_mac[5]);
                 
@@ -128,8 +128,9 @@ static void on_data_recv(const esp_now_recv_info_t *recv_info, const uint8_t *da
                 }
             }
         break;
+        }
 
-        case COMM_MSG_PAIR_ACK:
+        case COMM_MSG_PAIR_ACK: {
             if (s_is_pairing) {
                 if (msg->payload.pair_info.pairing_token != s_pairing_token) {
                     ESP_LOGW(TAG, "Rejected PAIR_ACK: token mismatch");
@@ -152,9 +153,10 @@ static void on_data_recv(const esp_now_recv_info_t *recv_info, const uint8_t *da
             }
 
         break;
+        }
 
-        case COMM_MSG_PAIR_TEMP: 
-            s_peers_temp[0] = src_mac;
+        case COMM_MSG_PAIR_TEMP: {
+            memcpy(s_peers_temp[0], src_mac, ESP_NOW_ETH_ALEN);
         break; 
 
         case COMM_MSG_LIGHT_DATA:
@@ -169,16 +171,18 @@ static void on_data_recv(const esp_now_recv_info_t *recv_info, const uint8_t *da
                 }
             }
         break;
+        }
 
-        case COMM_MSG_FLASH:
+        case COMM_MSG_FLASH: {
             const esp_err_t err = light_outputs_identify_start();
             if (err != ESP_OK) {
                 ESP_LOGW(TAG, "Identify start failed: %s", esp_err_to_name(err));
             }
 
         break;
+        }
 
-        case COMM_MSG_FLASH_STOP:
+        case COMM_MSG_FLASH_STOP: {
             const esp_err_t err = light_outputs_identify_stop();
             if (err != ESP_OK) {
                 ESP_LOGW(TAG, "Identify stop failed: %s", esp_err_to_name(err));
@@ -189,7 +193,7 @@ static void on_data_recv(const esp_now_recv_info_t *recv_info, const uint8_t *da
         default:
         ESP_LOGW(TAG, "Unkown message type: 0x%02X", msg->msg_type);
         break;
-
+        }
     }   
 }
 
@@ -312,13 +316,17 @@ esp_err_t trailer_wireless_register_pair_callback(trailer_paired_cb_t cb) {
 }
 
 esp_err_t trailer_wireless_unpair(void) {
+    esp_err_t ret = ESP_OK;
     for (uint8_t i = 0U; i < s_peer_count; i++) {
         s_peers[i].is_paired = false;
         s_peers[i].is_connected = false;
-        s_peer_count = 0;
         // add clear NVS
-        ret = esp_now_del_peer(s_peers[i].mac);
+        const esp_err_t err = esp_now_del_peer(s_peers[i].mac);
+        if ((err != ESP_OK) && (err != ESP_ERR_ESPNOW_NOT_FOUND)) {
+            ret = err;
+        }
     }
+    s_peer_count = 0U;
     return ret;
 }
 
