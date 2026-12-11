@@ -199,11 +199,7 @@ static void on_ble_cmd_recv(const char *cmd, uint16_t len) {
 
     ESP_LOGI(TAG, "Dispatching BLE command (%u bytes): %s", (unsigned int)len, cmd);
 
-    /*
-     * TODO: parse ASCII commands per docs/app_protocol.md (e.g. VERSION, PAIR START,
-     * FLASH <MAC>, FLASH STOP, LABEL <MAC> <SIGNALS> <label>, DONE), call
-     * cab_wireless_send_to(...) for OTM actions, and reply via icm_ble_send_event(...).
-     */
+
 }
 
 esp_err_t cab_wireless_init(void) {

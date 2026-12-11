@@ -12,9 +12,9 @@
             "type": "platformio-debug",
             "request": "launch",
             "name": "PIO Debug",
-            "executable": "C:/Users/christdn/Documents/Git/Wireless_Trailer/.pio/build/esp32-s3/firmware.elf",
+            "executable": "C:/Users/kallica/CapStone/Wireless_Trailer/.pio/build/esp32-s3/firmware.elf",
             "projectEnvName": "esp32-s3",
-            "toolchainBinDir": "C:/Users/christdn/.platformio/packages/toolchain-xtensa-esp-elf/bin",
+            "toolchainBinDir": "C:/Users/kallica/.platformio/packages/toolchain-xtensa-esp-elf/bin",
             "internalConsoleOptions": "openOnSessionStart",
             "preLaunchTask": {
                 "type": "PlatformIO",
@@ -25,18 +25,18 @@
             "type": "platformio-debug",
             "request": "launch",
             "name": "PIO Debug (skip Pre-Debug)",
-            "executable": "C:/Users/christdn/Documents/Git/Wireless_Trailer/.pio/build/esp32-s3/firmware.elf",
+            "executable": "C:/Users/kallica/CapStone/Wireless_Trailer/.pio/build/esp32-s3/firmware.elf",
             "projectEnvName": "esp32-s3",
-            "toolchainBinDir": "C:/Users/christdn/.platformio/packages/toolchain-xtensa-esp-elf/bin",
+            "toolchainBinDir": "C:/Users/kallica/.platformio/packages/toolchain-xtensa-esp-elf/bin",
             "internalConsoleOptions": "openOnSessionStart"
         },
         {
             "type": "platformio-debug",
             "request": "launch",
             "name": "PIO Debug (without uploading)",
-            "executable": "C:/Users/christdn/Documents/Git/Wireless_Trailer/.pio/build/esp32-s3/firmware.elf",
+            "executable": "C:/Users/kallica/CapStone/Wireless_Trailer/.pio/build/esp32-s3/firmware.elf",
             "projectEnvName": "esp32-s3",
-            "toolchainBinDir": "C:/Users/christdn/.platformio/packages/toolchain-xtensa-esp-elf/bin",
+            "toolchainBinDir": "C:/Users/kallica/.platformio/packages/toolchain-xtensa-esp-elf/bin",
             "internalConsoleOptions": "openOnSessionStart",
             "loadMode": "manual"
         }
