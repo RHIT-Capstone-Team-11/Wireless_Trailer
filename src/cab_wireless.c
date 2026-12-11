@@ -165,13 +165,321 @@ static void on_data_recv(const esp_now_recv_info_t *recv_info, const uint8_t *da
     }
 }
 
+#define CAB_BLE_CMD_MAX_LEN      (128U)
+#define CAB_BLE_KEYWORD_MAX_LEN  (32U)
+#define CAB_BLE_MAX_ARGS         (8U)
+
+typedef struct {
+    char keyword[CAB_BLE_KEYWORD_MAX_LEN + 1U];
+    char raw_args[CAB_BLE_CMD_MAX_LEN + 1U];
+    char args_buf[CAB_BLE_CMD_MAX_LEN + 1U];
+    const char *args[CAB_BLE_MAX_ARGS];
+    const char *arg_rest[CAB_BLE_MAX_ARGS];
+    uint8_t arg_count;
+} cab_ble_msg_t;
+
+typedef enum {
+    CAB_BLE_CMD_UNKNOWN =   0X00,
+    CAB_BLE_CMD_VERSION =   0X01,
+    CAB_BLE_CMD_TIME =      0X02,
+    CAB_BLE_CMD_NAME =      0X03,
+    CAB_BLE_CMD_LIST =      0X04,
+    CAB_BLE_CMD_REMOVE =    0X05,
+    CAB_BLE_CMD_LABEL =     0X06,
+    CAB_BLE_CMD_FLASH =     0X07,
+    CAB_BLE_CMD_PAIR =      0X08,
+    CAB_BLE_CMD_DONE =      0X09,
+    CAB_BLE_CMD_ALERTS =    0X0A,
+    CAB_BLE_CMD_SILENCE =   0X0B,
+    CAB_BLE_CMD_STATUS =    0X0C,
+    CAB_BLE_CMD_LOG =       0X0D,
+    CAB_BLE_CMD_UPDATE =    0X0E,
+} cab_ble_cmd_id_t;
+
+typedef struct {
+    const char *keyword;
+    cab_ble_cmd_id_t id;
+} cab_ble_cmd_map_t;
+
+static cab_ble_cmd_id_t lookup_ble_cmd(const char *keyword) {
+    static const cab_ble_cmd_map_t s_cmd_map[] = {
+        { "VERSION", CAB_BLE_CMD_VERSION },
+        { "TIME",    CAB_BLE_CMD_TIME },
+        { "NAME",    CAB_BLE_CMD_NAME },
+        { "LIST",    CAB_BLE_CMD_LIST },
+        { "REMOVE",  CAB_BLE_CMD_REMOVE },
+        { "LABEL",   CAB_BLE_CMD_LABEL },
+        { "FLASH",   CAB_BLE_CMD_FLASH },
+        { "PAIR",    CAB_BLE_CMD_PAIR },
+        { "DONE",    CAB_BLE_CMD_DONE },
+        { "ALERTS",  CAB_BLE_CMD_ALERTS },
+        { "SILENCE", CAB_BLE_CMD_SILENCE },
+        { "STATUS",  CAB_BLE_CMD_STATUS },
+        { "LOG",     CAB_BLE_CMD_LOG },
+        { "UPDATE",  CAB_BLE_CMD_UPDATE }
+    };
+    if (keyword == NULL) {
+        return CAB_BLE_CMD_UNKNOWN;
+    }
+
+    const size_t count = sizeof(s_cmd_map) / sizeof(s_cmd_map[0]);
+    for (size_t i = 0U; i < count; i++) {
+        if (strcmp(keyword, s_cmd_map[i].keyword) == 0) {
+            return s_cmd_map[i].id;
+        }
+    }
+    return CAB_BLE_CMD_UNKNOWN;
+}
+
+static bool parse_ble_ascii_msg(const char *cmd, uint16_t len, cab_ble_msg_t *out_msg) {
+    if ((cmd == NULL) || (out_msg == NULL) || (len == 0U) || (len > CAB_BLE_CMD_MAX_LEN)) {
+        return false;
+    }
+
+    (void)memset(out_msg, 0, sizeof(*out_msg));
+
+    /* Trim trailing CR/LF/spaces in case a generic BLE app appends line endings. */
+    uint16_t trimmed_len = len;
+    while ((trimmed_len > 0U) &&
+           ((cmd[trimmed_len - 1U] == '\r') ||
+            (cmd[trimmed_len - 1U] == '\n') ||
+            (cmd[trimmed_len - 1U] == ' '))) {
+        trimmed_len--;
+    }
+
+    /* Skip leading spaces. */
+    uint16_t idx = 0U;
+    while ((idx < trimmed_len) && (cmd[idx] == ' ')) {
+        idx++;
+    }
+    if (idx >= trimmed_len) {
+        return false;
+    }
+
+    /* Extract the first space-delimited token as keyword. */
+    uint16_t kw_len = 0U;
+    while ((idx < trimmed_len) && (cmd[idx] != ' ')) {
+        if (kw_len >= CAB_BLE_KEYWORD_MAX_LEN) {
+            return false;
+        }
+        out_msg->keyword[kw_len] = cmd[idx];
+        kw_len++;
+        idx++;
+    }
+    out_msg->keyword[kw_len] = '\0';
+
+    /* Skip spaces between keyword and arguments. */
+    while ((idx < trimmed_len) && (cmd[idx] == ' ')) {
+        idx++;
+    }
+
+    /* Copy the remaining ASCII text into raw_args and split space-separated tokens into args[]. */
+    const uint16_t args_len = trimmed_len - idx;
+    if (args_len > 0U) {
+        (void)memcpy(out_msg->raw_args, &cmd[idx], (size_t)args_len);
+        out_msg->raw_args[args_len] = '\0';
+        (void)memcpy(out_msg->args_buf, &cmd[idx], (size_t)args_len);
+        out_msg->args_buf[args_len] = '\0';
+
+        uint16_t pos = 0U;
+        while ((pos < args_len) && (out_msg->arg_count < (uint8_t)CAB_BLE_MAX_ARGS)) {
+            while ((pos < args_len) && (out_msg->args_buf[pos] == ' ')) {
+                pos++;
+            }
+            if (pos >= args_len) {
+                break;
+            }
+
+            const uint8_t arg_idx = out_msg->arg_count;
+            out_msg->args[arg_idx] = &out_msg->args_buf[pos];
+            out_msg->arg_rest[arg_idx] = &out_msg->raw_args[pos];
+            out_msg->arg_count++;
+
+            while ((pos < args_len) && (out_msg->args_buf[pos] != ' ')) {
+                pos++;
+            }
+            if (pos < args_len) {
+                out_msg->args_buf[pos] = '\0';
+                pos++;
+            }
+        }
+    }
+
+    return true;
+}
+
+static bool parse_hex_nibble(char ch, uint8_t *out_nibble) {
+    if (out_nibble == NULL) {
+        return false;
+    }
+
+    if ((ch >= '0') && (ch <= '9')) {
+        *out_nibble = (uint8_t)((uint8_t)ch - (uint8_t)'0');
+        return true;
+    }
+    if ((ch >= 'A') && (ch <= 'F')) {
+        *out_nibble = (uint8_t)(((uint8_t)ch - (uint8_t)'A') + 10U);
+        return true;
+    }
+    if ((ch >= 'a') && (ch <= 'f')) {
+        *out_nibble = (uint8_t)(((uint8_t)ch - (uint8_t)'a') + 10U);
+        return true;
+    }
+
+    return false;
+}
+
+static bool parse_mac_str(const char *mac_str, uint8_t out_mac[ESP_NOW_ETH_ALEN]) {
+    static const size_t MAC_STR_LEN = 17U; /* "AA:BB:CC:DD:EE:FF" */
+
+    if ((mac_str == NULL) || (out_mac == NULL)) {
+        return false;
+    }
+    if (strlen(mac_str) != MAC_STR_LEN) {
+        return false;
+    }
+
+    uint8_t parsed[ESP_NOW_ETH_ALEN];
+    for (size_t i = 0U; i < (size_t)ESP_NOW_ETH_ALEN; i++) {
+        const size_t pos = i * 3U;
+        uint8_t hi = 0U;
+        uint8_t lo = 0U;
+
+        if (!parse_hex_nibble(mac_str[pos], &hi) || !parse_hex_nibble(mac_str[pos + 1U], &lo)) {
+            return false;
+        }
+        if ((i < ((size_t)ESP_NOW_ETH_ALEN - 1U)) && (mac_str[pos + 2U] != ':')) {
+            return false;
+        }
+
+        parsed[i] = (uint8_t)(((uint32_t)hi << 4U) | (uint32_t)lo);
+    }
+
+    (void)memcpy(out_mac, parsed, (size_t)ESP_NOW_ETH_ALEN);
+    return true;
+}
+
 // from App over BLE
 static void on_ble_cmd_recv(const char *cmd, uint16_t len) {
-    if (cmd == NULL) {
+    cab_ble_msg_t msg;
+    if (!parse_ble_ascii_msg(cmd, len, &msg)) {
+        ESP_LOGW(TAG, "Ignored invalid or empty BLE ASCII message");
         return;
     }
 
-    ESP_LOGI(TAG, "Dispatching BLE command (%u bytes): %s", (unsigned int)len, cmd);
+    ESP_LOGI(TAG, "BLE msg keyword=\"%s\" arg_count=%u raw_args=\"%s\"",
+             msg.keyword,
+             (unsigned int)msg.arg_count,
+             msg.raw_args);
+
+    const cab_ble_cmd_id_t cmd_id = lookup_ble_cmd(msg.keyword);
+
+    switch (cmd_id) {
+        case CAB_BLE_CMD_VERSION: {
+            
+            break;
+        }
+
+        case CAB_BLE_CMD_TIME: {
+            
+            break;
+        }
+
+        case CAB_BLE_CMD_NAME: {
+            
+            break;
+        }
+
+        case CAB_BLE_CMD_LIST: {
+            
+            break;
+        }
+
+        case CAB_BLE_CMD_REMOVE: {
+            if ((msg.arg_count == 1U) && (strcmp(msg.args[0], "ALL") == 0)) {
+                // remove all
+            } else {
+                // remove target mac
+            }
+            break;
+        }
+
+        case CAB_BLE_CMD_LABEL: {
+
+            break;
+        }
+
+        case CAB_BLE_CMD_FLASH: {
+            if ((msg.arg_count == 1U) && (strcmp(msg.args[0], "STOP") == 0)) {
+                
+            } else { 
+
+            }
+            break;
+        }
+
+        case CAB_BLE_CMD_PAIR: {
+            if ((msg.arg_count == 1U) && (strcmp(msg.args[0], "START") == 0)) {
+                // start the pairing process
+            } else if ((msg.arg_count == 1U) && (strcmp(msg.args[0], "CANCEL") == 0)) {
+                // cancel pairing process
+            } else {
+                // invalid
+            }
+            break;
+        }
+
+        case CAB_BLE_CMD_DONE: {
+            // end pairing
+            break;
+        }
+
+        case CAB_BLE_CMD_ALERTS: {
+            // send all alerts
+            break;
+        }
+
+        case CAB_BLE_CMD_SILENCE: {
+            // silence an alert
+            break;
+        }
+
+        case CAB_BLE_CMD_STATUS: {
+            if ((msg.arg_count == 1U) && (strcmp(msg.args[0], "ON") == 0)) {
+                // start polling one line of status from OTMs
+            } else if ((msg.arg_count == 1U) && (strcmp(msg.args[0], "OFF") == 0)) {
+                // stop polling status
+            } else if (msg.arg_count == 0U) {
+                // polling status of all OTMs
+            } else {
+                // invalid
+            }
+            break;
+        }
+
+        case CAB_BLE_CMD_LOG: {
+            if ((msg.arg_count == 1U) && (strcmp(msg.args[0], "CANCEL") == 0)) {
+                // cancel log
+            } else {
+                // pull log from records
+            }
+            break;
+        }
+
+        case CAB_BLE_CMD_UPDATE: {
+            /* TODO: Handle UPDATE <START|STATUS|FINISH|INSTALL|RETRY|CANCEL> ... */
+            break;
+        }
+
+        case CAB_BLE_CMD_UNKNOWN: {
+            break;
+        }
+
+        default: {
+            ESP_LOGW(TAG, "Unknown BLE command: %s", msg.keyword);
+            break;
+        }
+    }
 
 /*
     Needs to handle FLASH and FLASH_STOP in addition to PAIR_INFO

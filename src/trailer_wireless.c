@@ -158,8 +158,9 @@ static void on_data_recv(const esp_now_recv_info_t *recv_info, const uint8_t *da
         case COMM_MSG_PAIR_TEMP: {
             memcpy(s_peers_temp[0], src_mac, ESP_NOW_ETH_ALEN);
         break; 
+        }
 
-        case COMM_MSG_LIGHT_DATA:
+        case COMM_MSG_LIGHT_DATA: {
             if ((s_peers[0].is_paired) && !(memcmp(s_peers[0].mac, src_mac, ESP_NOW_ETH_ALEN))) {
                 s_peers[0].is_connected = true;
                 s_peers[0].last_seen_tick = xTaskGetTickCount();
@@ -189,8 +190,9 @@ static void on_data_recv(const esp_now_recv_info_t *recv_info, const uint8_t *da
             }
 
         break;
-
-        default:
+        }
+        
+        default: {
         ESP_LOGW(TAG, "Unkown message type: 0x%02X", msg->msg_type);
         break;
         }
