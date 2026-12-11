@@ -1,0 +1,12 @@
+# ICM flash layout, 8 MB (ESP32-S3-WROOM-1U-N8). Decided 2026-12-08: docs/system_plan.md item 22.
+# Written once over USB; never changed by a wireless update. Shared sections must keep the same
+# offsets as partitions_otm.csv.
+# Name,       Type, SubType,   Offset,   Size
+nvs,          data, nvs,       0x9000,   0x10000
+otadata,      data, ota,       0x19000,  0x2000
+phy_init,     data, phy,       0x1B000,  0x1000
+ota_0,        app,  ota_0,     0x20000,  0x200000
+ota_1,        app,  ota_1,     0x220000, 0x200000
+lamp_update,  data, undefined, 0x420000, 0x200000
+coredump,     data, coredump,  0x620000, 0x10000
+spare,        data, undefined, 0x630000, 0x1D0000

@@ -22,6 +22,11 @@
 build/
 sdkconfig.old
 sdkconfig.ci
+# Generated per build environment from sdkconfig.defaults (e.g. sdkconfig.icm). Only the defaults
+# file is committed; change settings there, then delete the generated file to regenerate it.
+sdkconfig
+sdkconfig.*
+!sdkconfig.defaults
 
 # Arduino IDE build files
 applet/
