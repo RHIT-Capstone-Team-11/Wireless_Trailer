@@ -107,3 +107,12 @@ bool cab_wireless_peer_connected(const uint8_t *peer_mac);
  */
 bool cab_wireless_get_peer_status(const uint8_t *peer_mac, trailer_status_t *out_status);
 
+/**
+ * @brief Seconds since the ICM last heard from a peer (a received packet or an ack to a send),
+ *        for the AGE_S field of the app's STATUS line (app_protocol.md 8.3).
+ *
+ * @param peer_mac 6 byte MAC address of the target trailer node.
+ * @return Seconds, or UINT32_MAX if the MAC isn't in the peer list.
+ */
+uint32_t cab_wireless_peer_age_s(const uint8_t *peer_mac);
+

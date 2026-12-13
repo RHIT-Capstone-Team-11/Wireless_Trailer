@@ -452,6 +452,186 @@ static void ble_reply_err(const char *command, const char *reason) {
     (void)ble_send_line(&line);   /* failure already logged; nothing else to do */
 }
 
+#if defined(ROLE_ICM)
+/* ---------------------------------------------------------------------------
+ * Connect-sequence replies (app_protocol.md sections 6 and 7): VERSION, TIME, LIST, ALERTS, STATUS.
+ * ICM build only: they read the ICM's saved lamps from app_config.
+ * ------------------------------------------------------------------------- */
+
+#define APP_PROTOCOL_VERSION    (1U)    /* app <-> ICM protocol (app_protocol.md 5.5), not ESP-NOW's */
+#define UTC_SECONDS_MAX_DIGITS  (10U)   /* TIME <utc_seconds>: fits in 32 bits until 2106 */
+
+/* True if text is 1 to max_digits decimal digits. */
+static bool is_decimal(const char *text, size_t max_digits) {
+    const size_t len = strlen(text);
+    bool ok = (len > 0U) && (len <= max_digits);
+    for (size_t i = 0U; ok && (i < len); i++) {
+        ok = (text[i] >= '0') && (text[i] <= '9');
+    }
+    return ok;
+}
+
+/* VERSION -> VERSION <firmware> <protocol> <serial> */
+static void reply_version(const cab_ble_msg_t *msg) {
+    if (msg->arg_count != 0U) {
+        ble_reply_err("VERSION", "BAD_FORMAT");
+        return;
+    }
+
+    uint8_t serial[APP_CONFIG_MAC_LEN];
+    const esp_err_t err = app_config_get_serial(serial);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Serial not readable: %s", esp_err_to_name(err));
+        (void)memset(serial, 0, sizeof(serial));
+    }
+
+    text_line_t line;
+    text_line_init(&line);
+    text_line_add_str(&line, "VERSION");
+    text_line_add_field(&line, app_config_get_firmware_version());
+    text_line_add_u32(&line, APP_PROTOCOL_VERSION);
+    text_line_add_mac(&line, serial);
+    (void)ble_send_line(&line);   /* failure already logged */
+}
+
+/* TIME <utc_seconds> -> OK TIME <trip> <uptime_s>. The ICM doesn't keep the phone's time: the app maps
+ * trip + uptime to real time itself (app_protocol.md 6, Session). */
+static void reply_time(const cab_ble_msg_t *msg) {
+    if ((msg->arg_count != 1U) || !is_decimal(msg->args[0], UTC_SECONDS_MAX_DIGITS)) {
+        ble_reply_err("TIME", "BAD_FORMAT");
+        return;
+    }
+
+    const uint32_t uptime_s = (uint32_t)(esp_timer_get_time() / 1000000LL);
+
+    text_line_t line;
+    text_line_init(&line);
+    text_line_add_str(&line, "OK TIME");
+    text_line_add_u32(&line, app_config_get_trip());
+    text_line_add_u32(&line, uptime_s);
+    (void)ble_send_line(&line);
+}
+
+/* LIST -> LIST <n>, then n x PAIRED <MAC> <SIGNALS> <ONLINE|OFFLINE> <label> */
+static void reply_list(const cab_ble_msg_t *msg) {
+    if (msg->arg_count != 0U) {
+        ble_reply_err("LIST", "BAD_FORMAT");
+        return;
+    }
+
+    const uint8_t count = app_config_lamp_count();
+    text_line_t line;
+    text_line_init(&line);
+    text_line_add_str(&line, "LIST");
+    text_line_add_u32(&line, count);
+    if (ble_send_line(&line) != ESP_OK) {
+        return;   /* phone gone: no point sending the rest */
+    }
+
+    for (uint8_t i = 0U; i < count; i++) {
+        app_config_lamp_t lamp;
+        if (!app_config_get_lamp(i, &lamp)) {
+            ESP_LOGE(TAG, "Lamp %u not readable", (unsigned int)i);
+            break;
+        }
+        text_line_init(&line);
+        text_line_add_str(&line, "PAIRED");
+        text_line_add_mac(&line, lamp.mac);
+        text_line_add_signals(&line, lamp.signals);
+        text_line_add_field(&line, cab_wireless_peer_connected(lamp.mac) ? "ONLINE" : "OFFLINE");
+        text_line_add_field(&line, lamp.label);   /* free text last (app_protocol.md 5.1) */
+        if (ble_send_line(&line) != ESP_OK) {
+            break;
+        }
+    }
+}
+
+/* ALERTS -> ALERTS <n>, then n x ALERT lines. No alerts are raised yet (demo_plan.md order, step 4). */
+static void reply_alerts(const cab_ble_msg_t *msg) {
+    if (msg->arg_count != 0U) {
+        ble_reply_err("ALERTS", "BAD_FORMAT");
+        return;
+    }
+
+    text_line_t line;
+    text_line_init(&line);
+    text_line_add_str(&line, "ALERTS");
+    text_line_add_u32(&line, 0U);
+    (void)ble_send_line(&line);
+}
+
+/* One STATUS <MAC> <ONLINE|OFFLINE> <RSSI> <FEEDS> <FAULTS> <CAP_MV> <FW> <AGE_S> line
+ * (app_protocol.md 8.3). Fields the OTM hasn't reported yet are "-" (RSSI, FEEDS, FW) or 0. */
+static esp_err_t send_status_line(const app_config_lamp_t *lamp) {
+    trailer_status_t status;
+    (void)memset(&status, 0, sizeof(status));
+    static const uint8_t s_no_mac[ESP_NOW_ETH_ALEN] = { 0U, 0U, 0U, 0U, 0U, 0U };
+
+    /* peer_mac is filled in when the first status packet arrives. */
+    const bool heard = cab_wireless_get_peer_status(lamp->mac, &status) &&
+                       (memcmp(status.peer_mac, s_no_mac, ESP_NOW_ETH_ALEN) != 0);
+    status.fw_version[COMM_FW_VERSION_LEN - 1U] = '\0';
+
+    uint32_t age_s = cab_wireless_peer_age_s(lamp->mac);
+    if (age_s == UINT32_MAX) {
+        age_s = 0U;   /* not in the peer list: OFFLINE says enough */
+    }
+
+    text_line_t line;
+    text_line_init(&line);
+    text_line_add_str(&line, "STATUS");
+    text_line_add_mac(&line, lamp->mac);
+    text_line_add_field(&line, cab_wireless_peer_connected(lamp->mac) ? "ONLINE" : "OFFLINE");
+    if (heard) {
+        text_line_add_i32(&line, (int32_t)status.rssi);
+    } else {
+        text_line_add_field(&line, "-");
+    }
+
+    const bool feed_a = heard && ((status.feeds & COMM_FEED_A) != 0U);
+    const bool feed_b = heard && ((status.feeds & COMM_FEED_B) != 0U);
+    if (feed_a && feed_b) {
+        text_line_add_field(&line, "AB");
+    } else if (feed_a) {
+        text_line_add_field(&line, "A");
+    } else if (feed_b) {
+        text_line_add_field(&line, "B");
+    } else {
+        text_line_add_field(&line, "-");
+    }
+
+    /* Lamp-fault detection is left out of the demo (demo_plan.md, firmware decision 9). */
+    text_line_add_field(&line, "-");
+    text_line_add_u32(&line, heard ? (uint32_t)status.battery_mv : 0U);
+    text_line_add_field(&line, (status.fw_version[0] != '\0') ? status.fw_version : "-");
+    text_line_add_u32(&line, age_s);
+    return ble_send_line(&line);
+}
+
+/* STATUS -> STATUS <n>, then n x STATUS <MAC> ... lines */
+static void reply_status(void) {
+    const uint8_t count = app_config_lamp_count();
+    text_line_t line;
+    text_line_init(&line);
+    text_line_add_str(&line, "STATUS");
+    text_line_add_u32(&line, count);
+    if (ble_send_line(&line) != ESP_OK) {
+        return;
+    }
+
+    for (uint8_t i = 0U; i < count; i++) {
+        app_config_lamp_t lamp;
+        if (!app_config_get_lamp(i, &lamp)) {
+            ESP_LOGE(TAG, "Lamp %u not readable", (unsigned int)i);
+            break;
+        }
+        if (send_status_line(&lamp) != ESP_OK) {
+            break;
+        }
+    }
+}
+#endif /* ROLE_ICM */
+
 // from App over BLE
 // Called by the command worker task (cab_cmd_task), one command at a time; queue_ble_cmd() feeds it.
 static void on_ble_cmd_recv(const char *cmd, uint16_t len) {
@@ -470,12 +650,16 @@ static void on_ble_cmd_recv(const char *cmd, uint16_t len) {
 
     switch (cmd_id) {
         case CAB_BLE_CMD_VERSION: {
-            
+#if defined(ROLE_ICM)
+            reply_version(&msg);
+#endif
             break;
         }
 
         case CAB_BLE_CMD_TIME: {
-            
+#if defined(ROLE_ICM)
+            reply_time(&msg);
+#endif
             break;
         }
 
@@ -485,7 +669,9 @@ static void on_ble_cmd_recv(const char *cmd, uint16_t len) {
         }
 
         case CAB_BLE_CMD_LIST: {
-            
+#if defined(ROLE_ICM)
+            reply_list(&msg);
+#endif
             break;
         }
 
@@ -530,6 +716,9 @@ static void on_ble_cmd_recv(const char *cmd, uint16_t len) {
 
         case CAB_BLE_CMD_ALERTS: {
             // send all alerts
+#if defined(ROLE_ICM)
+            reply_alerts(&msg);
+#endif
             break;
         }
 
@@ -545,8 +734,12 @@ static void on_ble_cmd_recv(const char *cmd, uint16_t len) {
                 // stop polling status
             } else if (msg.arg_count == 0U) {
                 // polling status of all OTMs
+#if defined(ROLE_ICM)
+                reply_status();
+#endif
             } else {
                 // invalid
+                ble_reply_err("STATUS", "BAD_FORMAT");
             }
             break;
         }
@@ -996,3 +1189,20 @@ bool cab_wireless_get_peer_status(const uint8_t *peer_mac, trailer_status_t *out
 }
 
 
+uint32_t cab_wireless_peer_age_s(const uint8_t *peer_mac) {
+    if (peer_mac == NULL) {
+        return UINT32_MAX;
+    }
+    uint32_t age_s = UINT32_MAX;
+    const TickType_t now = xTaskGetTickCount();
+    peers_lock();
+    for (uint8_t i = 0U; i < s_peer_count; i++) {
+        if (memcmp(s_peers[i].mac, peer_mac, ESP_NOW_ETH_ALEN) == 0) {
+            const TickType_t elapsed = now - s_peers[i].last_seen_tick;
+            age_s = (uint32_t)(((uint64_t)elapsed * (uint64_t)portTICK_PERIOD_MS) / 1000U);
+            break;
+        }
+    }
+    peers_unlock();
+    return age_s;
+}

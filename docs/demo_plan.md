@@ -309,6 +309,10 @@ Agreed 2026-12-13.
    - A lock on the ICM's peer list.
 1. **The connect-sequence replies** (`VERSION`, `TIME`, `LIST`, `ALERTS`, `STATUS`). The app should
    connect and show "no lamps", which proves BLE end to end.
+   - **Built 2026-12-13** (compiles; not yet tested on hardware). `ALERTS` replies `ALERTS 0` until
+     step 4. `STATUS` lines show `-` for RSSI, feeds and firmware until the OTM reports them (steps 3
+     and 4); faults are always `-` (lamp fault left out, decision 9). `STATUS ON` / `OFF` aren't
+     handled yet: only the app's diagnostics screen sends them.
 2. **The OTM's `main.c` (boot, light callback) and the ICM's light sender.** The OTM lamps follow
    the ICM's buttons.
 3. **Pairing on both sides** (`FOUND`, `FLASH`, `LABEL`, `PAIR_RESP`/`PAIR_ACK`, `BOOT_INFO`), plus
