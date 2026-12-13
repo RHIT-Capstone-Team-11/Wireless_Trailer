@@ -122,5 +122,12 @@ uint32_t cab_wireless_peer_age_s(const uint8_t *peer_mac);
  *        task, as the command worker would. Replies go to icm_ble_send_event().
  */
 void cab_wireless_test_command(const char *cmd);
+
+/**
+ * @brief Test-only hook: pass a packet from src_mac to the ESP-NOW receive callback, as if it had
+ *        arrived over the air with that signal strength.
+ */
+void cab_wireless_test_receive(const uint8_t *src_mac, uint8_t msg_type, const trailer_payload_t *payload,
+                               int8_t rssi);
 #endif
 

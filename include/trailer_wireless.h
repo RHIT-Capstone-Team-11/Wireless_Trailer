@@ -21,6 +21,12 @@ typedef void (*trailer_light_cb_t)(trailer_light_state_t state);
 typedef void (*trailer_paired_cb_t)(const uint8_t *cab_mac);
 
 /**
+ * @brief Callback invoked when the paired ICM sends COMM_MSG_UNPAIR (REMOVE in the app): the OTM
+ *        should forget the ICM and go back to pairing mode. Runs on the Wi-Fi task: don't block.
+ */
+typedef void (*trailer_unpair_cb_t)(void);
+
+/**
 * @brief Initialize WIFI and ESP-NOW transmitter
 */
 esp_err_t trailer_wireless_init(void);
@@ -39,6 +45,17 @@ bool trailer_wireless_is_pairing(void);
 * @brief callback for when a connection is exstablished
 */
 esp_err_t trailer_wireless_register_pair_callback(trailer_paired_cb_t cb);
+
+/**
+ * @brief Signals the ICM assigned in its last PAIR_RESP (TRAILER_SIGNAL_* bits, app_config.h). Read it
+ *        in the pair callback to save the pairing.
+ */
+uint8_t trailer_wireless_get_pair_signals(void);
+
+/**
+ * @brief Register for COMM_MSG_UNPAIR from the paired ICM.
+ */
+esp_err_t trailer_wireless_register_unpair_callback(trailer_unpair_cb_t cb);
 
 /**
  * @brief Clear pairing data (unpair from cab).
@@ -98,5 +115,13 @@ bool trailer_wireless_cab_connected(void);
  * @return true if a valid state has been received, false otherwise.
  */
 bool trailer_wireless_get_latest_state(trailer_light_state_t *out_state);
+
+#ifdef UNIT_TEST
+/**
+ * @brief Test-only hook (built only with -DUNIT_TEST): pass a packet from src_mac to the ESP-NOW
+ *        receive callback, as if it had arrived over the air.
+ */
+void trailer_wireless_test_receive(const uint8_t *src_mac, uint8_t msg_type, const trailer_payload_t *payload);
+#endif
 
 

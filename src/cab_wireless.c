@@ -21,11 +21,26 @@
  * for an OTM (LABEL up to 15 s), so each command is copied into a queue and handled on its own task.
  * The app sends one command at a time (app_protocol.md 5.2), so a short queue is enough.
  */
-#define CAB_CMD_QUEUE_LEN           (4U)
+#define CAB_CMD_QUEUE_LEN           (8U)      /* commands, plus events (FOUND) queued while one runs */
 #define CAB_CMD_TASK_STACK_BYTES    (4096U)   /* ESP-IDF stack sizes are in bytes. Not measured yet */
 #define CAB_CMD_TASK_PRIORITY       (5U)      /* below the vehicle_inputs sampling task (10) */
 #define CAB_REPLY_RETRIES           (3U)      /* a notify can fail while BLE buffers are full */
 #define CAB_REPLY_RETRY_DELAY_MS    (20U)
+
+/* Pairing (docs/pairing.md, system_plan item 8, app_protocol.md section 6) */
+#define CAB_PAIR_TIMEOUT_MS         (600000U) /* pairing ends after 10 min with no pairing command */
+#define CAB_ACK_WAIT_MS             (100U)    /* ESP-NOW reports each send within a few ms */
+#define CAB_SEND_ATTEMPTS           (3U)      /* sends tried per command before NOT_REACHED */
+#define CAB_PAIR_ACK_WAIT_MS        (1000U)   /* wait for PAIR_ACK after each PAIR_RESP */
+#define CAB_PAIR_RESP_TRIES         (5U)      /* LABEL gives up after ~5 s; the app waits 15 s */
+#define CAB_NOTIFY_ACK_OK           (0x01U)   /* task notification bits for the command worker */
+#define CAB_NOTIFY_ACK_FAIL         (0x02U)
+#define CAB_NOTIFY_PAIR_ACK         (0x04U)
+
+/* What the command worker is given (cab_cmd_item_t.kind) */
+#define CAB_ITEM_COMMAND            (0U)      /* an app command to handle */
+#define CAB_ITEM_EVENT              (1U)      /* a finished event line to send to the app (e.g. FOUND) */
+#define CAB_ITEM_PAIR_TIMEOUT       (2U)      /* pairing timed out: clean up, send PAIR ENDED TIMEOUT */
 
 static const char *TAG = "CAB_WIRELESS";
 
@@ -72,6 +87,26 @@ static cab_status_cb_t s_status_cb = NULL;
 static uint8_t s_peers_temp[CAB_MAX_PEERS][ESP_NOW_ETH_ALEN];
 static uint8_t s_temp_peer_count = 0U;
 
+/*
+ * The command worker waiting on the radio, set and read under s_peers_lock:
+ * - s_ack_task / s_ack_mac: the ESP-NOW ack of one send (FLASH, PAIR_RESP, UNPAIR).
+ * - s_label_task / s_label_mac / s_label_acked: the OTM's PAIR_ACK during LABEL.
+ */
+static TaskHandle_t s_ack_task = NULL;
+static uint8_t s_ack_mac[ESP_NOW_ETH_ALEN];
+static TaskHandle_t s_label_task = NULL;
+static uint8_t s_label_mac[ESP_NOW_ETH_ALEN];
+static bool s_label_acked = false;
+
+#if defined(ROLE_ICM)
+/* The lamp asked to blink (FLASH), if any. Command worker only. */
+static bool s_flash_active = false;
+static uint8_t s_flash_mac[ESP_NOW_ETH_ALEN];
+#endif
+
+/* Hand an event line or the pairing timeout to the command worker (defined with the queue below). */
+static void post_to_worker(uint8_t kind, const char *text);
+
 static void stop_pair_timer(void) {
     if (s_pair_timer != NULL) {
         /* ESP_ERR_INVALID_STATE only means the timer wasn't running. */
@@ -90,6 +125,7 @@ static void pair_timeout_cb(void *arg) {
 
     s_is_pairing = false;
     ESP_LOGI(TAG, "Pairing mode timed out");
+    post_to_worker(CAB_ITEM_PAIR_TIMEOUT, NULL);   /* worker cleans up and sends PAIR ENDED TIMEOUT */
 }
 
 
@@ -99,6 +135,9 @@ static void on_data_sent(const esp_now_send_info_t *tx_info, esp_now_send_status
     if (mac_addr == NULL) {
         return;
     }
+    TaskHandle_t notify_task = NULL;
+    uint32_t notify_bits = 0U;
+
     peers_lock();
     for (uint8_t i = 0U; i < s_peer_count; i++) {
         if (memcmp(s_peers[i].mac, mac_addr, ESP_NOW_ETH_ALEN) == 0) {
@@ -109,7 +148,16 @@ static void on_data_sent(const esp_now_send_info_t *tx_info, esp_now_send_status
             break;
         }
     }
+    // A command waiting for this send's ack (send_wait_ack)
+    if ((s_ack_task != NULL) && (memcmp(s_ack_mac, mac_addr, ESP_NOW_ETH_ALEN) == 0)) {
+        notify_task = s_ack_task;
+        notify_bits = (status == ESP_NOW_SEND_SUCCESS) ? CAB_NOTIFY_ACK_OK : CAB_NOTIFY_ACK_FAIL;
+    }
     peers_unlock();
+
+    if (notify_task != NULL) {
+        (void)xTaskNotify(notify_task, notify_bits, eSetBits);   /* eSetBits always returns pdPASS */
+    }
 }
 
 // from OTM
@@ -140,6 +188,8 @@ static void on_data_recv(const esp_now_recv_info_t *recv_info, const uint8_t *da
     // Set under the lock, called after it is released.
     bool call_pair_cb = false;
     bool call_status_cb = false;
+    bool found_new = false;               // a new unpaired OTM: tell the app (FOUND)
+    TaskHandle_t label_task = NULL;       // LABEL waiting for this PAIR_ACK
     trailer_status_t status_copy;
     (void)memset(&status_copy, 0, sizeof(status_copy));
 
@@ -153,6 +203,7 @@ static void on_data_recv(const esp_now_recv_info_t *recv_info, const uint8_t *da
                 if (s_temp_peer_count == 0) {
                     memcpy(s_peers_temp[0], src_mac, ESP_NOW_ETH_ALEN);
                     s_temp_peer_count++;
+                    found_new = true;
                 }
                 else {
                     for (uint8_t i = 0U; i < s_temp_peer_count; i++) {
@@ -161,9 +212,10 @@ static void on_data_recv(const esp_now_recv_info_t *recv_info, const uint8_t *da
                             break;
                         }
                     }
-                    if (!in_temp) {
+                    if (!in_temp && (s_temp_peer_count < CAB_MAX_PEERS)) { // list full: ignore the rest
                     memcpy(s_peers_temp[s_temp_peer_count], src_mac, ESP_NOW_ETH_ALEN);
                         s_temp_peer_count++;
+                        found_new = true;
                     }
                 }
             }
@@ -188,6 +240,12 @@ static void on_data_recv(const esp_now_recv_info_t *recv_info, const uint8_t *da
                 }
 
                 call_pair_cb = (s_pair_cb != NULL);
+
+                // LABEL is waiting for this lamp's PAIR_ACK
+                if ((s_label_task != NULL) && (memcmp(s_label_mac, src_mac, ESP_NOW_ETH_ALEN) == 0)) {
+                    s_label_acked = true;
+                    label_task = s_label_task;
+                }
             }
             break;
         }
@@ -211,6 +269,20 @@ static void on_data_recv(const esp_now_recv_info_t *recv_info, const uint8_t *da
         break;
         }
 
+        case COMM_MSG_BOOT_INFO: { // From a paired OTM at boot and after pairing: its firmware version
+            for (uint8_t i = 0U; i < s_peer_count; i++) {
+                if (memcmp(s_peers[i].mac, src_mac, ESP_NOW_ETH_ALEN) == 0) {
+                    s_peers[i].is_connected = true;
+                    s_peers[i].last_seen_tick = xTaskGetTickCount();
+                    (void)memcpy(s_peers[i].last_status.fw_version, msg->payload.boot_info.fw_version,
+                                 COMM_FW_VERSION_LEN);
+                    s_peers[i].last_status.fw_version[COMM_FW_VERSION_LEN - 1U] = '\0';
+                    break;
+                }
+            }
+        break;
+        }
+
         default: {
             ESP_LOGW(TAG, "Unknown message type: 0x%02X", msg->msg_type);
             break;
@@ -223,6 +295,18 @@ static void on_data_recv(const esp_now_recv_info_t *recv_info, const uint8_t *da
     }
     if (call_status_cb) {
         s_status_cb(&status_copy);
+    }
+    if (label_task != NULL) {
+        (void)xTaskNotify(label_task, CAB_NOTIFY_PAIR_ACK, eSetBits);
+    }
+    if (found_new) {
+        // FOUND <MAC> <RSSI> (app_protocol.md 8): sent by the command worker, not this Wi-Fi task.
+        text_line_t line;
+        text_line_init(&line);
+        text_line_add_str(&line, "FOUND");
+        text_line_add_mac(&line, src_mac);
+        text_line_add_i32(&line, (recv_info->rx_ctrl != NULL) ? (int32_t)recv_info->rx_ctrl->rssi : 0);
+        post_to_worker(CAB_ITEM_EVENT, line.text);
     }
 }
 
@@ -630,6 +714,371 @@ static void reply_status(void) {
         }
     }
 }
+
+/* ---------------------------------------------------------------------------
+ * Pairing and removing lamps (app_protocol.md 6; docs/pairing.md; system_plan items 5, 7, 8)
+ * ------------------------------------------------------------------------- */
+
+static void reply_text(const char *text) {
+    text_line_t line;
+    text_line_init(&line);
+    text_line_add_str(&line, text);
+    (void)ble_send_line(&line);
+}
+
+static void reply_fail(const uint8_t mac[ESP_NOW_ETH_ALEN], const char *reason) {
+    text_line_t line;
+    text_line_fail(&line, mac, reason);
+    (void)ble_send_line(&line);
+}
+
+/* OK <MAC>, or OK <MAC> NOT_REACHED */
+static void reply_ok_mac(const char *prefix, const uint8_t mac[ESP_NOW_ETH_ALEN], bool not_reached) {
+    text_line_t line;
+    text_line_init(&line);
+    text_line_add_str(&line, prefix);
+    text_line_add_mac(&line, mac);
+    if (not_reached) {
+        text_line_add_field(&line, "NOT_REACHED");
+    }
+    (void)ble_send_line(&line);
+}
+
+/* ESP-NOW only sends to MACs the driver knows: register a found (not yet paired) OTM with it. */
+static esp_err_t ensure_driver_peer(const uint8_t mac[ESP_NOW_ETH_ALEN]) {
+    if (esp_now_is_peer_exist(mac)) {
+        return ESP_OK;
+    }
+    esp_now_peer_info_t peer_info;
+    (void)memset(&peer_info, 0, sizeof(peer_info));
+    (void)memcpy(peer_info.peer_addr, mac, ESP_NOW_ETH_ALEN);
+    peer_info.channel = CAB_WIRELESS_WIFI_CHANNEL;
+    peer_info.ifidx = WIFI_IF_STA;
+    peer_info.encrypt = false;
+    const esp_err_t err = esp_now_add_peer(&peer_info);
+    return (err == ESP_ERR_ESPNOW_EXIST) ? ESP_OK : err;
+}
+
+/*
+ * Send one packet and wait for its ESP-NOW ack (the OTM's radio got it), up to CAB_SEND_ATTEMPTS
+ * tries. ESP_OK, ESP_ERR_TIMEOUT / ESP_FAIL if never acked, or the send error.
+ */
+static esp_err_t send_wait_ack(const uint8_t mac[ESP_NOW_ETH_ALEN], comm_msg_type_t msg_type,
+                               const trailer_payload_t *payload) {
+    esp_err_t result = ESP_ERR_TIMEOUT;
+
+    peers_lock();
+    (void)memcpy(s_ack_mac, mac, ESP_NOW_ETH_ALEN);
+    s_ack_task = xTaskGetCurrentTaskHandle();
+    peers_unlock();
+
+    for (uint32_t attempt = 0U; (attempt < CAB_SEND_ATTEMPTS) && (result != ESP_OK); attempt++) {
+        (void)ulTaskNotifyValueClear(NULL, CAB_NOTIFY_ACK_OK | CAB_NOTIFY_ACK_FAIL);
+        const esp_err_t err = cab_wireless_send_to(mac, msg_type, payload);
+        if (err != ESP_OK) {
+            result = err;
+            vTaskDelay(pdMS_TO_TICKS(CAB_REPLY_RETRY_DELAY_MS));
+        } else {
+            result = ESP_ERR_TIMEOUT;
+            const TickType_t start = xTaskGetTickCount();
+            const TickType_t limit = pdMS_TO_TICKS(CAB_ACK_WAIT_MS);
+            bool done = false;
+            while (!done) {
+                const TickType_t waited = xTaskGetTickCount() - start;
+                uint32_t bits = 0U;
+                if (waited >= limit) {
+                    done = true;
+                } else if (xTaskNotifyWait(0U, UINT32_MAX, &bits, limit - waited) == pdTRUE) {
+                    if ((bits & CAB_NOTIFY_ACK_OK) != 0U) {
+                        result = ESP_OK;
+                        done = true;
+                    } else if ((bits & CAB_NOTIFY_ACK_FAIL) != 0U) {
+                        result = ESP_FAIL;   /* the radio gave up after its own retries */
+                        done = true;
+                    } else {
+                        /* another bit (PAIR_ACK is tracked by s_label_acked): keep waiting */
+                    }
+                } else {
+                    done = true;
+                }
+            }
+        }
+    }
+
+    peers_lock();
+    s_ack_task = NULL;
+    peers_unlock();
+    return result;
+}
+
+static bool temp_contains(const uint8_t mac[ESP_NOW_ETH_ALEN]) {
+    bool found = false;
+    peers_lock();
+    for (uint8_t i = 0U; (i < s_temp_peer_count) && !found; i++) {
+        found = (memcmp(s_peers_temp[i], mac, ESP_NOW_ETH_ALEN) == 0);
+    }
+    peers_unlock();
+    return found;
+}
+
+static void temp_remove(const uint8_t mac[ESP_NOW_ETH_ALEN]) {
+    peers_lock();
+    for (uint8_t i = 0U; i < s_temp_peer_count; i++) {
+        if (memcmp(s_peers_temp[i], mac, ESP_NOW_ETH_ALEN) == 0) {
+            for (uint8_t j = i; j < (s_temp_peer_count - 1U); j++) {
+                (void)memcpy(s_peers_temp[j], s_peers_temp[j + 1U], ESP_NOW_ETH_ALEN);
+            }
+            s_temp_peer_count--;
+            break;
+        }
+    }
+    peers_unlock();
+}
+
+/* Caller holds s_peers_lock. */
+static bool peer_listed_locked(const uint8_t mac[ESP_NOW_ETH_ALEN]) {
+    bool listed = false;
+    for (uint8_t i = 0U; (i < s_peer_count) && !listed; i++) {
+        listed = (memcmp(s_peers[i].mac, mac, ESP_NOW_ETH_ALEN) == 0);
+    }
+    return listed;
+}
+
+/* Stop the blinking lamp, if any (FLASH STOP, another FLASH, end of pairing). */
+static void stop_flash(void) {
+    if (s_flash_active) {
+        trailer_payload_t payload;
+        (void)memset(&payload, 0, sizeof(payload));
+        payload.flash.enable = false;
+        (void)cab_wireless_send_to(s_flash_mac, COMM_MSG_FLASH_STOP, &payload);   /* best effort */
+        s_flash_active = false;
+    }
+}
+
+/* Any pairing command restarts the 10-minute timeout (system_plan item 8). */
+static void touch_pairing(void) {
+    if (s_is_pairing && (s_pair_timer != NULL)) {
+        stop_pair_timer();
+        const esp_err_t err = esp_timer_start_once(s_pair_timer, (uint64_t)CAB_PAIR_TIMEOUT_MS * 1000ULL);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "Pairing timer restart failed: %s", esp_err_to_name(err));
+        }
+    }
+}
+
+/* DONE, PAIR CANCEL, timeout: stop blinking, forget the found lamps that weren't paired. */
+static void end_pairing(void) {
+    s_is_pairing = false;
+    stop_pair_timer();
+    stop_flash();
+
+    peers_lock();
+    for (uint8_t i = 0U; i < s_temp_peer_count; i++) {
+        if (!peer_listed_locked(s_peers_temp[i])) {
+            (void)esp_now_del_peer(s_peers_temp[i]);   /* NOT_FOUND if FLASH never registered it */
+        }
+    }
+    s_temp_peer_count = 0U;
+    peers_unlock();
+    ESP_LOGI(TAG, "Pairing mode ended");
+}
+
+static void pairing_timed_out(void) {
+    end_pairing();
+    reply_text("PAIR ENDED TIMEOUT");   /* event (app_protocol.md 8) */
+}
+
+/* FLASH <MAC>: blink a found lamp (pairing) or a paired lamp. Only one blinks at a time. */
+static void flash_lamp(const cab_ble_msg_t *msg) {
+    uint8_t mac[ESP_NOW_ETH_ALEN];
+    if ((msg->arg_count != 1U) || !parse_mac_str(msg->args[0], mac)) {
+        ble_reply_err("FLASH", "BAD_FORMAT");
+        return;
+    }
+
+    const bool paired = app_config_find_lamp(mac, NULL);
+    const bool found = s_is_pairing && temp_contains(mac);
+    if (!paired && !found) {
+        reply_fail(mac, "UNKNOWN_MAC");
+        return;
+    }
+    touch_pairing();
+
+    if (s_flash_active && (memcmp(s_flash_mac, mac, ESP_NOW_ETH_ALEN) != 0)) {
+        stop_flash();   /* a new FLASH silently stops the previous one */
+    }
+
+    esp_err_t err = paired ? ESP_OK : ensure_driver_peer(mac);
+    if (err == ESP_OK) {
+        trailer_payload_t payload;
+        (void)memset(&payload, 0, sizeof(payload));
+        payload.flash.enable = true;
+        err = send_wait_ack(mac, COMM_MSG_FLASH, &payload);
+    }
+
+    if (err == ESP_OK) {
+        s_flash_active = true;
+        (void)memcpy(s_flash_mac, mac, ESP_NOW_ETH_ALEN);
+        reply_ok_mac("OK FLASH", mac, false);
+    } else {
+        reply_fail(mac, "NOT_REACHED");
+    }
+}
+
+/* Send PAIR_RESP (with the signals) until the OTM answers PAIR_ACK, about 5 s at most. */
+static bool pair_lamp(const uint8_t mac[ESP_NOW_ETH_ALEN], trailer_signal_mask_t signals) {
+    bool acked = false;
+
+    peers_lock();
+    (void)memcpy(s_label_mac, mac, ESP_NOW_ETH_ALEN);
+    s_label_acked = false;
+    s_label_task = xTaskGetCurrentTaskHandle();
+    peers_unlock();
+
+    trailer_payload_t payload;
+    (void)memset(&payload, 0, sizeof(payload));
+    payload.pair_info.trailer_index = 0U;
+    payload.pair_info.pairing_token = s_pairing_token;
+    payload.pair_info.signals = (uint8_t)signals;
+
+    for (uint32_t attempt = 0U; (attempt < CAB_PAIR_RESP_TRIES) && !acked; attempt++) {
+        (void)send_wait_ack(mac, COMM_MSG_PAIR_RESP, &payload);   /* the PAIR_ACK is what counts */
+        const TickType_t start = xTaskGetTickCount();
+        while (!acked && ((xTaskGetTickCount() - start) < pdMS_TO_TICKS(CAB_PAIR_ACK_WAIT_MS))) {
+            peers_lock();
+            acked = s_label_acked;
+            peers_unlock();
+            if (!acked) {
+                uint32_t bits = 0U;
+                (void)xTaskNotifyWait(0U, UINT32_MAX, &bits, pdMS_TO_TICKS(20U));
+            }
+        }
+    }
+
+    peers_lock();
+    s_label_task = NULL;
+    peers_unlock();
+    return acked;
+}
+
+/*
+ * LABEL <MAC> <SIGNALS> <label> during pairing: pair a found lamp. It is saved at the OK <MAC>
+ * (system_plan item 8). Editing a paired lamp outside pairing (item 4) isn't built yet: NOT_NOW.
+ */
+static void label_lamp(const cab_ble_msg_t *msg) {
+    uint8_t mac[ESP_NOW_ETH_ALEN];
+    if ((msg->arg_count < 3U) || !parse_mac_str(msg->args[0], mac)) {
+        ble_reply_err("LABEL", "BAD_FORMAT");
+        return;
+    }
+    if (!s_is_pairing) {
+        ble_reply_err("LABEL", "NOT_NOW");
+        return;
+    }
+
+    trailer_signal_mask_t signals = TRAILER_SIGNAL_NONE;
+    if (!text_parse_signals(msg->args[1], &signals) || !app_config_signals_are_valid(signals)) {
+        reply_fail(mac, "BAD_SIGNALS");
+        return;
+    }
+    const char *label = msg->arg_rest[2];   /* free text: the rest of the line, spaces included */
+    if ((strlen(label) > APP_CONFIG_LABEL_MAX_LEN) || !app_config_label_is_valid(label)) {
+        reply_fail(mac, "BAD_LABEL");
+        return;
+    }
+    if (!temp_contains(mac)) {
+        reply_fail(mac, "UNKNOWN_MAC");
+        return;
+    }
+    // A lamp that forgot this ICM (its button, or a reflash) can be paired again: replace its record.
+    const bool already = app_config_find_lamp(mac, NULL);
+    if (!already && (app_config_lamp_count() >= APP_CONFIG_MAX_LAMPS)) {
+        reply_fail(mac, "FULL");
+        return;
+    }
+    touch_pairing();
+
+    // Registered by FLASH normally; LABEL without a FLASH first (e.g. from nRF Connect) needs it too.
+    if ((ensure_driver_peer(mac) != ESP_OK) || !pair_lamp(mac, signals)) {
+        reply_fail(mac, "NOT_REACHED");
+        return;
+    }
+
+    if (already) {
+        (void)app_config_remove_lamp(mac);   /* replaced just below */
+    }
+    app_config_lamp_t lamp;
+    (void)memset(&lamp, 0, sizeof(lamp));   /* link key zeros until security is built (item 25) */
+    (void)memcpy(lamp.mac, mac, ESP_NOW_ETH_ALEN);
+    lamp.signals = signals;
+    (void)strncpy(lamp.label, label, APP_CONFIG_LABEL_MAX_LEN);
+    const esp_err_t err = app_config_add_lamp(&lamp);
+    if (err != ESP_OK) {
+        // The OTM saved its side; the ICM couldn't. LIST won't show it, so the user can try again.
+        ESP_LOGE(TAG, "Lamp not saved: %s", esp_err_to_name(err));
+        reply_fail(mac, (err == ESP_ERR_NO_MEM) ? "FULL" : "NOT_REACHED");
+        return;
+    }
+
+    const esp_err_t peer_err = cab_wireless_add_peer(mac);
+    if (peer_err != ESP_OK) {
+        ESP_LOGE(TAG, "Paired lamp not added as a peer: %s", esp_err_to_name(peer_err));
+    }
+    temp_remove(mac);
+    if (s_flash_active && (memcmp(s_flash_mac, mac, ESP_NOW_ETH_ALEN) == 0)) {
+        s_flash_active = false;   /* the OTM stops its own blink when it saves the pairing */
+    }
+    reply_ok_mac("OK", mac, false);
+}
+
+/* Remove one saved lamp: tell it to forget the ICM (UNPAIR) if it can be reached, then forget it. */
+static void remove_lamp_mac(const uint8_t mac[ESP_NOW_ETH_ALEN]) {
+    trailer_payload_t payload;
+    (void)memset(&payload, 0, sizeof(payload));
+    const bool reached = (send_wait_ack(mac, COMM_MSG_UNPAIR, &payload) == ESP_OK);
+
+    const esp_err_t err = app_config_remove_lamp(mac);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Lamp not removed from flash: %s", esp_err_to_name(err));
+    }
+    (void)cab_wireless_remove_peer(mac);   /* NOT_FOUND if it never became a peer */
+    if (s_flash_active && (memcmp(s_flash_mac, mac, ESP_NOW_ETH_ALEN) == 0)) {
+        s_flash_active = false;
+    }
+    reply_ok_mac("OK", mac, !reached);
+}
+
+/* REMOVE <MAC> (system_plan item 5) */
+static void remove_one_lamp(const cab_ble_msg_t *msg) {
+    uint8_t mac[ESP_NOW_ETH_ALEN];
+    if ((msg->arg_count != 1U) || !parse_mac_str(msg->args[0], mac)) {
+        ble_reply_err("REMOVE", "BAD_FORMAT");
+        return;
+    }
+    if (!app_config_find_lamp(mac, NULL)) {
+        reply_fail(mac, "UNKNOWN_MAC");
+        return;
+    }
+    remove_lamp_mac(mac);
+}
+
+/* REMOVE ALL (system_plan item 7): one OK <MAC> [NOT_REACHED] per lamp, then OK ALL. */
+static void remove_all_lamps(void) {
+    uint8_t macs[APP_CONFIG_MAX_LAMPS][ESP_NOW_ETH_ALEN];
+    uint8_t count = 0U;
+    const uint8_t saved = app_config_lamp_count();
+    for (uint8_t i = 0U; (i < saved) && (count < APP_CONFIG_MAX_LAMPS); i++) {
+        app_config_lamp_t lamp;
+        if (app_config_get_lamp(i, &lamp)) {
+            (void)memcpy(macs[count], lamp.mac, ESP_NOW_ETH_ALEN);
+            count++;
+        }
+    }
+    for (uint8_t i = 0U; i < count; i++) {
+        remove_lamp_mac(macs[i]);
+    }
+    reply_text("OK ALL");
+}
 #endif /* ROLE_ICM */
 
 // from App over BLE
@@ -676,41 +1125,74 @@ static void on_ble_cmd_recv(const char *cmd, uint16_t len) {
         }
 
         case CAB_BLE_CMD_REMOVE: {
+#if defined(ROLE_ICM)
             if ((msg.arg_count == 1U) && (strcmp(msg.args[0], "ALL") == 0)) {
                 // remove all
+                remove_all_lamps();
             } else {
                 // remove target mac
+                remove_one_lamp(&msg);
             }
+#endif
             break;
         }
 
         case CAB_BLE_CMD_LABEL: {
-
+#if defined(ROLE_ICM)
+            label_lamp(&msg);
+#endif
             break;
         }
 
         case CAB_BLE_CMD_FLASH: {
+#if defined(ROLE_ICM)
             if ((msg.arg_count == 1U) && (strcmp(msg.args[0], "STOP") == 0)) {
-                
+                stop_flash();
+                reply_text("OK FLASH STOP");
             } else { 
-
+                flash_lamp(&msg);
             }
+#endif
             break;
         }
 
         case CAB_BLE_CMD_PAIR: {
+#if defined(ROLE_ICM)
             if ((msg.arg_count == 1U) && (strcmp(msg.args[0], "START") == 0)) {
                 // start the pairing process
+                if (cab_wireless_start_pairing(CAB_PAIR_TIMEOUT_MS) == ESP_OK) {
+                    reply_text("OK PAIR");
+                } else {
+                    ble_reply_err("PAIR", "NOT_NOW");   /* already pairing */
+                }
             } else if ((msg.arg_count == 1U) && (strcmp(msg.args[0], "CANCEL") == 0)) {
                 // cancel pairing process
+                if (s_is_pairing) {
+                    end_pairing();   /* only the lamp in progress is dropped: saved lamps stay */
+                    reply_text("OK CANCEL");
+                } else {
+                    ble_reply_err("PAIR CANCEL", "NOT_NOW");
+                }
             } else {
                 // invalid
+                ble_reply_err("PAIR", "BAD_FORMAT");
             }
+#endif
             break;
         }
 
         case CAB_BLE_CMD_DONE: {
             // end pairing
+#if defined(ROLE_ICM)
+            if (msg.arg_count != 0U) {
+                ble_reply_err("DONE", "BAD_FORMAT");
+            } else if (!s_is_pairing) {
+                ble_reply_err("DONE", "NOT_NOW");
+            } else {
+                end_pairing();
+                reply_text("OK DONE");
+            }
+#endif
             break;
         }
 
@@ -815,6 +1297,7 @@ static void on_ble_cmd_recv(const char *cmd, uint16_t len) {
  * ------------------------------------------------------------------------- */
 
 typedef struct {
+    uint8_t  kind;                             /* CAB_ITEM_* */
     char     text[CAB_BLE_CMD_MAX_LEN + 1U];   /* NUL-terminated */
     uint16_t len;
 } cab_cmd_item_t;
@@ -834,6 +1317,7 @@ static void queue_ble_cmd(const char *cmd, uint16_t len) {
     }
 
     cab_cmd_item_t item;
+    item.kind = CAB_ITEM_COMMAND;
     (void)memcpy(item.text, cmd, (size_t)len);
     item.text[len] = '\0';
     item.len = len;
@@ -844,13 +1328,51 @@ static void queue_ble_cmd(const char *cmd, uint16_t len) {
     }
 }
 
+// From any task (Wi-Fi, esp_timer): never waits.
+static void post_to_worker(uint8_t kind, const char *text) {
+    if (s_cmd_queue == NULL) {
+        return;
+    }
+    cab_cmd_item_t item;
+    (void)memset(&item, 0, sizeof(item));
+    item.kind = kind;
+    if (text != NULL) {
+        const size_t len = strnlen(text, CAB_BLE_CMD_MAX_LEN);
+        (void)memcpy(item.text, text, len);
+        item.text[len] = '\0';
+        item.len = (uint16_t)len;
+    }
+    if (xQueueSend(s_cmd_queue, &item, 0U) != pdTRUE) {
+        ESP_LOGW(TAG, "Worker queue full, dropped item %u", (unsigned int)kind);
+    }
+}
+
 static void cab_cmd_task(void *arg) {
     (void)arg;
     cab_cmd_item_t item;
 
     for (;;) {
         if (xQueueReceive(s_cmd_queue, &item, portMAX_DELAY) == pdTRUE) {
-            on_ble_cmd_recv(item.text, item.len);
+            switch (item.kind) {
+                case CAB_ITEM_COMMAND:
+                    on_ble_cmd_recv(item.text, item.len);
+                    break;
+                case CAB_ITEM_EVENT: {
+                    text_line_t line;
+                    text_line_init(&line);
+                    text_line_add_str(&line, item.text);
+                    (void)ble_send_line(&line);   /* no phone connected: nothing to do */
+                    break;
+                }
+                case CAB_ITEM_PAIR_TIMEOUT:
+#if defined(ROLE_ICM)
+                    pairing_timed_out();
+#endif
+                    break;
+                default:
+                    ESP_LOGW(TAG, "Unknown worker item %u", (unsigned int)item.kind);
+                    break;
+            }
         }
     }
 }
@@ -1212,5 +1734,35 @@ void cab_wireless_test_command(const char *cmd) {
     if (cmd != NULL) {
         on_ble_cmd_recv(cmd, (uint16_t)strlen(cmd));
     }
+}
+#endif
+
+#ifdef UNIT_TEST
+// Test-only: build a valid packet and pass it to the receive callback, as if it came over ESP-NOW.
+static void test_receive(const uint8_t *src_mac, uint8_t msg_type, const trailer_payload_t *payload,
+                         int8_t rssi) {
+    trailer_message_t msg;
+    (void)memset(&msg, 0, sizeof(msg));
+    msg.id = COMM_ID;
+    msg.version = COMM_PROTOCAL_VERSION;
+    msg.msg_type = msg_type;
+    if (payload != NULL) {
+        msg.payload = *payload;
+    }
+    msg.checksum = comm_calc_checksum(&msg);
+
+    wifi_pkt_rx_ctrl_t rx_ctrl;
+    (void)memset(&rx_ctrl, 0, sizeof(rx_ctrl));
+    rx_ctrl.rssi = rssi;
+    esp_now_recv_info_t info;
+    (void)memset(&info, 0, sizeof(info));
+    info.src_addr = (uint8_t *)src_mac;
+    info.rx_ctrl = &rx_ctrl;
+    on_data_recv(&info, (const uint8_t *)&msg, (int)sizeof(msg));
+}
+
+void cab_wireless_test_receive(const uint8_t *src_mac, uint8_t msg_type, const trailer_payload_t *payload,
+                               int8_t rssi) {
+    test_receive(src_mac, msg_type, payload, rssi);
 }
 #endif

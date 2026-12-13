@@ -29,6 +29,8 @@ static bool s_is_pairing = false;
 static esp_timer_handle_t s_pair_timer = NULL;
 static trailer_paired_cb_t s_pair_cb = NULL;
 static trailer_light_cb_t s_light_cb = NULL;
+static trailer_unpair_cb_t s_unpair_cb = NULL;
+static uint8_t s_pair_signals = 0U;   // signals from the last PAIR_RESP
 static trailer_light_state_t s_latest_light_state = { .raw = 0U };
 static bool s_has_light_state = false;
 
@@ -121,6 +123,7 @@ static void on_data_recv(const esp_now_recv_info_t *recv_info, const uint8_t *da
             if (s_is_pairing) {
                 ESP_LOGI(TAG, "Pair response received from %02X:%02X:%02X:%02X:%02X:%02X", src_mac[0], src_mac[1], src_mac[2], src_mac[3], src_mac[4], src_mac[5]);
                 
+                s_pair_signals = msg->payload.pair_info.signals;
                 (void)trailer_wireless_set_cab(src_mac);
                 
                 trailer_payload_t ack_payload;
@@ -135,6 +138,15 @@ static void on_data_recv(const esp_now_recv_info_t *recv_info, const uint8_t *da
                 if (s_pair_cb != NULL) {
                     s_pair_cb(src_mac);
                 }
+            } else if (from_paired_icm) {
+                // Our ICM sent PAIR_RESP again: it didn't get our PAIR_ACK, so send it again.
+                trailer_payload_t ack_payload;
+                (void)memset(&ack_payload, 0, sizeof(ack_payload));
+                ack_payload.pair_info.trailer_index = msg->payload.pair_info.trailer_index;
+                ack_payload.pair_info.pairing_token = msg->payload.pair_info.pairing_token;
+                (void)trailer_wireless_send_to(src_mac, COMM_MSG_PAIR_ACK, &ack_payload);
+            } else {
+                // Paired to another ICM: ignore (system_plan item 9).
             }
         break;
         }
@@ -198,6 +210,16 @@ static void on_data_recv(const esp_now_recv_info_t *recv_info, const uint8_t *da
                 ESP_LOGW(TAG, "Identify stop failed: %s", esp_err_to_name(err));
             }
 
+        break;
+        }
+
+        case COMM_MSG_UNPAIR: { // From the paired ICM only (REMOVE in the app)
+            if (from_paired_icm) {
+                ESP_LOGI(TAG, "Unpair received from the ICM");
+                if (s_unpair_cb != NULL) {
+                    s_unpair_cb();
+                }
+            }
         break;
         }
         
@@ -341,6 +363,15 @@ esp_err_t trailer_wireless_unpair(void) {
     return ret;
 }
 
+uint8_t trailer_wireless_get_pair_signals(void) {
+    return s_pair_signals;
+}
+
+esp_err_t trailer_wireless_register_unpair_callback(trailer_unpair_cb_t cb) {
+    s_unpair_cb = cb;
+    return ESP_OK;
+}
+
 esp_err_t trailer_wireless_register_status_callback(trailer_light_cb_t cb) {
     s_light_cb = cb;
     return ESP_OK;
@@ -434,3 +465,32 @@ bool trailer_wireless_get_latest_state(trailer_light_state_t *out_state) {
     return true;
 }
 
+
+#ifdef UNIT_TEST
+// Test-only: build a valid packet and pass it to the receive callback, as if it came over ESP-NOW.
+static void test_receive(const uint8_t *src_mac, uint8_t msg_type, const trailer_payload_t *payload,
+                         int8_t rssi) {
+    trailer_message_t msg;
+    (void)memset(&msg, 0, sizeof(msg));
+    msg.id = COMM_ID;
+    msg.version = COMM_PROTOCAL_VERSION;
+    msg.msg_type = msg_type;
+    if (payload != NULL) {
+        msg.payload = *payload;
+    }
+    msg.checksum = comm_calc_checksum(&msg);
+
+    wifi_pkt_rx_ctrl_t rx_ctrl;
+    (void)memset(&rx_ctrl, 0, sizeof(rx_ctrl));
+    rx_ctrl.rssi = rssi;
+    esp_now_recv_info_t info;
+    (void)memset(&info, 0, sizeof(info));
+    info.src_addr = (uint8_t *)src_mac;
+    info.rx_ctrl = &rx_ctrl;
+    on_data_recv(&info, (const uint8_t *)&msg, (int)sizeof(msg));
+}
+
+void trailer_wireless_test_receive(const uint8_t *src_mac, uint8_t msg_type, const trailer_payload_t *payload) {
+    test_receive(src_mac, msg_type, payload, -40);
+}
+#endif

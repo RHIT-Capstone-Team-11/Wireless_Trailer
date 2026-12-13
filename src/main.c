@@ -13,6 +13,7 @@
 #elif defined(ROLE_OTM)
 #include "trailer_wireless.h"
 #include "light_outputs.h"
+#include "otm_pairing.h"
 #endif
 
 // If a required module fails to start, wait this long (so the error can be read on the serial
@@ -102,17 +103,8 @@ void app_main(void)
         // Signals this OTM's lamp follows, saved at pairing. NONE (not paired yet) = all outputs off.
         restart_if_failed("Light outputs mask", light_outputs_set_mask(app_config_get_signal_mask()));
         restart_if_failed("Light callback", trailer_wireless_register_status_callback(on_light_state));
-
-        // Startup (system_plan item 10): back to the saved ICM, or wait to be paired (pairing.md).
-        uint8_t icm_mac[APP_CONFIG_MAC_LEN];
-        if (app_config_get_icm_mac(icm_mac)) {
-            restart_if_failed("Saved ICM", trailer_wireless_set_cab(icm_mac));
-            ESP_LOGI(TAG, "Paired: following ICM %02X:%02X:%02X:%02X:%02X:%02X", icm_mac[0], icm_mac[1],
-                     icm_mac[2], icm_mac[3], icm_mac[4], icm_mac[5]);
-        } else {
-            restart_if_failed("Pairing", trailer_wireless_start_pairing());
-            ESP_LOGI(TAG, "Not paired: in pairing mode");
-        }
+        // Saved ICM or pairing mode, PAIR_RESP / UNPAIR handling, the SW3 button (otm_pairing.c).
+        restart_if_failed("Pairing", otm_pairing_init());
     #else
     #error "Neither ROLE_ICM nor ROLE_OTM defined. Select an appropriate build enviroment."
     #endif

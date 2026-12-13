@@ -1,6 +1,6 @@
 /*
- * On-board tests for cab_wireless (ICM): the app's connect-sequence replies, the peer list and its
- * lock. No wiring needed.
+ * On-board tests for cab_wireless (ICM): the app's connect-sequence replies, pairing (FOUND, FLASH,
+ * LABEL, DONE, PAIR CANCEL, REMOVE), the peer list and its lock. No wiring needed. Takes ~30 s.
  *
  *   pio test -e icm_test -f test_cab_wireless
  *
@@ -213,6 +213,256 @@ static void test_unknown_and_messy_commands(void)
 }
 
 /* ---------------------------------------------------------------------------
+ * Pairing (app_protocol.md 6, pairing.md). The OTM is played by cab_wireless_test_receive(); no real
+ * OTM answers, so sends to it get no ESP-NOW ack (NOT_REACHED where the protocol says so).
+ * ------------------------------------------------------------------------- */
+
+static const uint8_t s_mac_otm[APP_CONFIG_MAC_LEN] = { 0x24U, 0x0AU, 0xC4U, 0x00U, 0x00U, 0x10U };
+
+static void otm_sends(uint8_t msg_type, const trailer_payload_t *payload)
+{
+    cab_wireless_test_receive(s_mac_otm, msg_type, payload, -40);
+}
+
+/* Wait for the command worker to send queued events (FOUND). */
+static void let_worker_run(void)
+{
+    vTaskDelay(pdMS_TO_TICKS(100));
+}
+
+static bool event_seen(const char *line)
+{
+    for (uint32_t i = 0U; i < icm_ble_test_event_count(); i++) {
+        if (strcmp(icm_ble_test_event(i), line) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Plays the OTM's PAIR_ACK 200 ms after LABEL starts waiting for it. */
+static void pair_ack_task(void *arg)
+{
+    (void)arg;
+    vTaskDelay(pdMS_TO_TICKS(200));
+    trailer_payload_t payload;
+    (void)memset(&payload, 0, sizeof(payload));
+    otm_sends(COMM_MSG_PAIR_ACK, &payload);
+    vTaskDelete(NULL);
+}
+
+static void test_pair_start_and_not_now(void)
+{
+    expect_reply("DONE", "ERR DONE NOT_NOW");                 /* not pairing yet */
+    expect_reply("PAIR CANCEL", "ERR PAIR CANCEL NOT_NOW");
+    expect_reply("PAIR", "ERR PAIR BAD_FORMAT");
+    expect_reply("LABEL 24:0A:C4:00:00:10 LEFT left", "ERR LABEL NOT_NOW");   /* editing not built */
+    expect_reply("PAIR START", "OK PAIR");
+    expect_reply("PAIR START", "ERR PAIR NOT_NOW");           /* already pairing */
+}
+
+static void test_found_event(void)
+{
+    char mac[18];
+    mac_text(s_mac_otm, mac);
+    char found[40];
+    (void)strcpy(found, "FOUND ");
+    (void)strcat(found, mac);
+    (void)strcat(found, " -40");
+
+    icm_ble_test_clear_events();
+    trailer_payload_t payload;
+    (void)memset(&payload, 0, sizeof(payload));
+    otm_sends(COMM_MSG_PAIR_REQ, &payload);
+    let_worker_run();
+    TEST_ASSERT_TRUE_MESSAGE(event_seen(found), found);
+
+    /* The OTM keeps broadcasting every 500 ms: FOUND only the first time. */
+    icm_ble_test_clear_events();
+    otm_sends(COMM_MSG_PAIR_REQ, &payload);
+    let_worker_run();
+    TEST_ASSERT_EQUAL_UINT32(0U, icm_ble_test_event_count());
+}
+
+static void test_flash_found_lamp(void)
+{
+    char mac[18];
+    mac_text(s_mac_otm, mac);
+    char line[48];
+
+    expect_reply("FLASH", "ERR FLASH BAD_FORMAT");
+    expect_reply("FLASH 24:0A:C4:00:00", "ERR FLASH BAD_FORMAT");
+    expect_reply("FLASH 24:0A:C4:00:00:99", "FAIL 24:0A:C4:00:00:99 UNKNOWN_MAC");   /* never found */
+
+    /* Found but no real OTM there: the radio never acks. */
+    (void)strcpy(line, "FLASH ");
+    (void)strcat(line, mac);
+    char fail[48];
+    (void)strcpy(fail, "FAIL ");
+    (void)strcat(fail, mac);
+    (void)strcat(fail, " NOT_REACHED");
+    expect_reply(line, fail);
+
+    expect_reply("FLASH STOP", "OK FLASH STOP");
+}
+
+static void test_label_rejects_bad_input(void)
+{
+    char mac[18];
+    mac_text(s_mac_otm, mac);
+    char cmd[96];
+    char reply[64];
+
+    (void)strcpy(cmd, "LABEL ");
+    (void)strcat(cmd, mac);
+    expect_reply(cmd, "ERR LABEL BAD_FORMAT");                 /* no signals or label */
+
+    (void)strcpy(cmd, "LABEL ");
+    (void)strcat(cmd, mac);
+    (void)strcat(cmd, " LEFT,RIGHT both");
+    (void)strcpy(reply, "FAIL ");
+    (void)strcat(reply, mac);
+    (void)strcat(reply, " BAD_SIGNALS");
+    expect_reply(cmd, reply);
+
+    (void)strcpy(cmd, "LABEL ");
+    (void)strcat(cmd, mac);
+    (void)strcat(cmd, " BACKUP reverse");
+    expect_reply(cmd, reply);                                  /* BACKUP not allowed yet */
+
+    (void)strcpy(cmd, "LABEL ");
+    (void)strcat(cmd, mac);
+    (void)strcat(cmd, " LEFT bad_label!");
+    (void)strcpy(reply, "FAIL ");
+    (void)strcat(reply, mac);
+    (void)strcat(reply, " BAD_LABEL");
+    expect_reply(cmd, reply);
+
+    expect_reply("LABEL 24:0A:C4:00:00:99 LEFT left", "FAIL 24:0A:C4:00:00:99 UNKNOWN_MAC");
+}
+
+static void test_label_no_answer_not_reached(void)   /* ~7 s: all PAIR_RESP tries */
+{
+    char mac[18];
+    mac_text(s_mac_otm, mac);
+    char cmd[96];
+    char reply[64];
+    (void)strcpy(cmd, "LABEL ");
+    (void)strcat(cmd, mac);
+    (void)strcat(cmd, " LEFT left tail");
+    (void)strcpy(reply, "FAIL ");
+    (void)strcat(reply, mac);
+    (void)strcat(reply, " NOT_REACHED");
+    expect_reply(cmd, reply);
+    expect_reply("LIST", "LIST 0");                            /* nothing saved */
+}
+
+static void test_label_pairs_and_saves(void)
+{
+    char mac[18];
+    mac_text(s_mac_otm, mac);
+    char cmd[96];
+    char ok[32];
+    (void)strcpy(cmd, "LABEL ");
+    (void)strcat(cmd, mac);
+    (void)strcat(cmd, " RUN,LEFT left tail light");
+    (void)strcpy(ok, "OK ");
+    (void)strcat(ok, mac);
+
+    TEST_ASSERT_EQUAL(pdPASS, xTaskCreate(pair_ack_task, "pair_ack", 4096, NULL, 5, NULL));
+    expect_reply(cmd, ok);
+
+    app_config_lamp_t lamp;
+    TEST_ASSERT_TRUE(app_config_find_lamp(s_mac_otm, &lamp));
+    TEST_ASSERT_EQUAL_HEX8(TRAILER_SIGNAL_RUN | TRAILER_SIGNAL_LEFT, lamp.signals);
+    TEST_ASSERT_EQUAL_STRING("left tail light", lamp.label);
+    TEST_ASSERT_TRUE(cab_wireless_peer_connected(s_mac_otm));   /* now an ESP-NOW peer */
+
+    /* It's no longer a found lamp: a second LABEL during pairing is UNKNOWN_MAC. */
+    char unknown[64];
+    (void)strcpy(unknown, "FAIL ");
+    (void)strcat(unknown, mac);
+    (void)strcat(unknown, " UNKNOWN_MAC");
+    expect_reply(cmd, unknown);
+
+    expect_reply("DONE", "OK DONE");
+    expect_reply("DONE", "ERR DONE NOT_NOW");
+
+    char paired[96];
+    (void)strcpy(paired, "PAIRED ");
+    (void)strcat(paired, mac);
+    (void)strcat(paired, " RUN,LEFT ONLINE left tail light");
+    const char *const lines[] = { "LIST 1", paired };
+    expect_replies("LIST", 2U, lines);
+}
+
+static void test_boot_info_fills_firmware(void)
+{
+    trailer_payload_t payload;
+    (void)memset(&payload, 0, sizeof(payload));
+    (void)strncpy(payload.boot_info.fw_version, "2026.12.13", COMM_FW_VERSION_LEN - 1U);
+    otm_sends(COMM_MSG_BOOT_INFO, &payload);
+
+    trailer_status_t status;
+    TEST_ASSERT_TRUE(cab_wireless_get_peer_status(s_mac_otm, &status));
+    TEST_ASSERT_EQUAL_STRING("2026.12.13", status.fw_version);
+}
+
+static void test_cancel_ends_pairing(void)
+{
+    expect_reply("PAIR START", "OK PAIR");
+    expect_reply("PAIR CANCEL", "OK CANCEL");
+    expect_reply("PAIR CANCEL", "ERR PAIR CANCEL NOT_NOW");
+    /* Found lamps are forgotten when pairing ends. */
+    expect_reply("FLASH 24:0A:C4:00:00:77", "FAIL 24:0A:C4:00:00:77 UNKNOWN_MAC");
+}
+
+static void test_remove(void)
+{
+    char mac[18];
+    mac_text(s_mac_otm, mac);
+    char cmd[40];
+    char ok[48];
+
+    expect_reply("REMOVE", "ERR REMOVE BAD_FORMAT");
+    expect_reply("REMOVE 24:0A:C4:00:00:99", "FAIL 24:0A:C4:00:00:99 UNKNOWN_MAC");
+
+    /* No real OTM to tell: removed from the ICM only. */
+    (void)strcpy(cmd, "REMOVE ");
+    (void)strcat(cmd, mac);
+    (void)strcpy(ok, "OK ");
+    (void)strcat(ok, mac);
+    (void)strcat(ok, " NOT_REACHED");
+    expect_reply(cmd, ok);
+    TEST_ASSERT_FALSE(app_config_find_lamp(s_mac_otm, NULL));
+    TEST_ASSERT_FALSE(cab_wireless_peer_connected(s_mac_otm));
+    expect_reply("LIST", "LIST 0");
+}
+
+static void test_remove_all(void)
+{
+    add_lamp(s_mac_left, TRAILER_SIGNAL_LEFT, "left");
+    add_lamp(s_mac_right, TRAILER_SIGNAL_RIGHT, "right");
+    char left[18];
+    char right[18];
+    mac_text(s_mac_left, left);
+    mac_text(s_mac_right, right);
+    char ok_left[48];
+    char ok_right[48];
+    (void)strcpy(ok_left, "OK ");
+    (void)strcat(ok_left, left);
+    (void)strcat(ok_left, " NOT_REACHED");
+    (void)strcpy(ok_right, "OK ");
+    (void)strcat(ok_right, right);
+    (void)strcat(ok_right, " NOT_REACHED");
+    const char *const lines[] = { ok_left, ok_right, "OK ALL" };
+    expect_replies("REMOVE ALL", 3U, lines);
+    TEST_ASSERT_EQUAL_UINT8(0U, app_config_lamp_count());
+
+    expect_reply("REMOVE ALL", "OK ALL");                      /* none left */
+}
+
+/* ---------------------------------------------------------------------------
  * Peer list
  * ------------------------------------------------------------------------- */
 
@@ -393,6 +643,17 @@ void app_main(void)
     RUN_TEST(test_status_empty);
     RUN_TEST(test_list_and_status_with_lamps);
     RUN_TEST(test_unknown_and_messy_commands);
+
+    RUN_TEST(test_pair_start_and_not_now);
+    RUN_TEST(test_found_event);
+    RUN_TEST(test_flash_found_lamp);
+    RUN_TEST(test_label_rejects_bad_input);
+    RUN_TEST(test_label_no_answer_not_reached);
+    RUN_TEST(test_label_pairs_and_saves);
+    RUN_TEST(test_boot_info_fills_firmware);
+    RUN_TEST(test_cancel_ends_pairing);
+    RUN_TEST(test_remove);
+    RUN_TEST(test_remove_all);
 
     RUN_TEST(test_peers_add_remove);
     RUN_TEST(test_peers_limit_20);

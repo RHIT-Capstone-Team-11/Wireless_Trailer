@@ -323,6 +323,16 @@ Agreed 2026-12-13.
      pairing is step 3.
 3. **Pairing on both sides** (`FOUND`, `FLASH`, `LABEL`, `PAIR_RESP`/`PAIR_ACK`, `BOOT_INFO`), plus
    `REMOVE`/`UNPAIR` and the OTM's button for rehearsal resets.
+   - **Built 2026-12-13** (compiles; not yet tested on hardware). ICM: `PAIR START` / `PAIR CANCEL`,
+     `FOUND` once per lamp, `FLASH` / `FLASH STOP` (one lamp at a time), `LABEL` (pairing only: sends
+     `PAIR_RESP` with the signals until the OTM answers `PAIR_ACK`, then saves), `DONE`, `REMOVE` /
+     `REMOVE ALL` (sends `UNPAIR`), `PAIR ENDED TIMEOUT` after 10 min; stores each OTM's `BOOT_INFO`
+     firmware version. OTM (`otm_pairing.c`): saves the pairing from `PAIR_RESP`, stops the blink,
+     sends `BOOT_INFO`; `UNPAIR` or a SW3 press forgets the ICM and goes back to pairing.
+   - **Fixed:** if an OTM's `PAIR_ACK` is lost, it now answers the ICM's repeated `PAIR_RESP` instead of
+     ignoring it (`trailer_wireless.c`); the ICM's found-lamp list can't overflow past 20.
+   - **Not built:** `LOST`, `FAIL … NOT_SELECTED`, renaming with `LABEL` outside pairing, ending
+     pairing when the phone disconnects. Tests: `docs/tests/pairing.md`.
 4. **Status and link health, then alerts with the buzzer, LED and SW3.** Most alerts depend on the
    OTM's 1 s status reports.
 5. Rehearse with the phone connected. BLE and ESP-NOW share one radio, so watch for lamp lag.
