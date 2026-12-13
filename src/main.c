@@ -8,6 +8,7 @@
 
 #if defined(ROLE_ICM)
 #include "cab_wireless.h"
+#include "light_sender.h"
 #include "vehicle_inputs.h"
 #elif defined(ROLE_OTM)
 #include "trailer_wireless.h"
@@ -35,6 +36,33 @@ static void restart_if_failed(const char *module, esp_err_t err)
         esp_restart();
     }
 }
+
+#if defined(ROLE_ICM)
+// Startup (system_plan item 10): every lamp saved at pairing becomes an ESP-NOW peer again, so the
+// light packets reach it. A lamp that can't be added is logged; the others still work.
+static void add_saved_lamps(void)
+{
+    const uint8_t count = app_config_lamp_count();
+    for (uint8_t i = 0U; i < count; i++) {
+        app_config_lamp_t lamp;
+        if (!app_config_get_lamp(i, &lamp)) {
+            ESP_LOGE(TAG, "Saved lamp %u not readable", (unsigned int)i);
+        } else {
+            const esp_err_t err = cab_wireless_add_peer(lamp.mac);
+            if (err != ESP_OK) {
+                ESP_LOGE(TAG, "Saved lamp %u not added as a peer: %s", (unsigned int)i, esp_err_to_name(err));
+            }
+        }
+    }
+    ESP_LOGI(TAG, "%u saved lamp(s)", (unsigned int)count);
+}
+#elif defined(ROLE_OTM)
+// Runs on the Wi-Fi task for each light packet from the paired ICM: drive the lamps.
+static void on_light_state(trailer_light_state_t state)
+{
+    light_outputs_set(state);
+}
+#endif
 
 void app_main(void)
 {
@@ -64,13 +92,27 @@ void app_main(void)
             ESP_LOGW(TAG, "Trip number not saved; this trip's log times can't be told apart.");
         }
         restart_if_failed("Cab wireless (ESP-NOW)", cab_wireless_init());
+        add_saved_lamps();
         restart_if_failed("Vehicle inputs", vehicle_inputs_init());
+        restart_if_failed("Light sender", light_sender_init());
     #elif defined(ROLE_OTM)
         ESP_LOGI(TAG, "Role: OTM Initializing.");
-        trailer_wireless_init();
-        ESP_ERROR_CHECK(light_outputs_init());
+        restart_if_failed("Trailer wireless (ESP-NOW)", trailer_wireless_init());
+        restart_if_failed("Light outputs", light_outputs_init());
         // Signals this OTM's lamp follows, saved at pairing. NONE (not paired yet) = all outputs off.
-        ESP_ERROR_CHECK(light_outputs_set_mask(app_config_get_signal_mask()));
+        restart_if_failed("Light outputs mask", light_outputs_set_mask(app_config_get_signal_mask()));
+        restart_if_failed("Light callback", trailer_wireless_register_status_callback(on_light_state));
+
+        // Startup (system_plan item 10): back to the saved ICM, or wait to be paired (pairing.md).
+        uint8_t icm_mac[APP_CONFIG_MAC_LEN];
+        if (app_config_get_icm_mac(icm_mac)) {
+            restart_if_failed("Saved ICM", trailer_wireless_set_cab(icm_mac));
+            ESP_LOGI(TAG, "Paired: following ICM %02X:%02X:%02X:%02X:%02X:%02X", icm_mac[0], icm_mac[1],
+                     icm_mac[2], icm_mac[3], icm_mac[4], icm_mac[5]);
+        } else {
+            restart_if_failed("Pairing", trailer_wireless_start_pairing());
+            ESP_LOGI(TAG, "Not paired: in pairing mode");
+        }
     #else
     #error "Neither ROLE_ICM nor ROLE_OTM defined. Select an appropriate build enviroment."
     #endif

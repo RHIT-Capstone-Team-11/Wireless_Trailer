@@ -315,6 +315,12 @@ Agreed 2026-12-13.
      handled yet: only the app's diagnostics screen sends them.
 2. **The OTM's `main.c` (boot, light callback) and the ICM's light sender.** The OTM lamps follow
    the ICM's buttons.
+   - **Built 2026-12-13** (compiles; not yet tested on hardware). ICM: `light_sender.c` sends
+     `LIGHT_DATA` to each paired OTM on every input change and every 50 ms; saved lamps are added as
+     peers at boot. OTM: loads its saved ICM at boot or starts pairing, drives the lamps from each
+     light packet, and every init goes through `restart_if_failed`.
+   - **Testable only after step 3:** the lamps follow the buttons only once an OTM is paired, and
+     pairing is step 3.
 3. **Pairing on both sides** (`FOUND`, `FLASH`, `LABEL`, `PAIR_RESP`/`PAIR_ACK`, `BOOT_INFO`), plus
    `REMOVE`/`UNPAIR` and the OTM's button for rehearsal resets.
 4. **Status and link health, then alerts with the buzzer, LED and SW3.** Most alerts depend on the
