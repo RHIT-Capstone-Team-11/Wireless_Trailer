@@ -31,6 +31,7 @@ static trailer_paired_cb_t s_pair_cb = NULL;
 static trailer_light_cb_t s_light_cb = NULL;
 static trailer_unpair_cb_t s_unpair_cb = NULL;
 static uint8_t s_pair_signals = 0U;   // signals from the last PAIR_RESP
+static volatile uint32_t s_cab_ack_count = 0U;   // sends to the ICM its radio acknowledged
 static trailer_light_state_t s_latest_light_state = { .raw = 0U };
 static bool s_has_light_state = false;
 
@@ -79,6 +80,7 @@ static void on_data_sent(const esp_now_send_info_t *tx_info, esp_now_send_status
             s_peers[i].is_connected = (status == ESP_NOW_SEND_SUCCESS);
             if (status == ESP_NOW_SEND_SUCCESS) {
                 s_peers[i].last_seen_tick = xTaskGetTickCount();
+                s_cab_ack_count++;
             }
             break;
         }
@@ -361,6 +363,10 @@ esp_err_t trailer_wireless_unpair(void) {
     }
     s_peer_count = 0U;
     return ret;
+}
+
+uint32_t trailer_wireless_ack_count(void) {
+    return s_cab_ack_count;
 }
 
 uint8_t trailer_wireless_get_pair_signals(void) {

@@ -53,6 +53,12 @@ esp_err_t trailer_wireless_register_pair_callback(trailer_paired_cb_t cb);
 uint8_t trailer_wireless_get_pair_signals(void);
 
 /**
+ * @brief How many sends to the paired ICM its radio has acknowledged so far. Compare before and after
+ *        a send to know that it arrived (POWER_LOST, system_plan item 12).
+ */
+uint32_t trailer_wireless_ack_count(void);
+
+/**
  * @brief Register for COMM_MSG_UNPAIR from the paired ICM.
  */
 esp_err_t trailer_wireless_register_unpair_callback(trailer_unpair_cb_t cb);

@@ -14,7 +14,9 @@
 #include "text_line.h"
 
 #define CAB_MAX_PEERS    20U
-#define CAB_PEER_TIMEOUT_TICKS pdMS_TO_TICKS(3000)
+// No packet or ack from an OTM for this long = offline / LAMP_SILENT (system_plan item 15, decided
+// 2026-12-13: 1 s; the light packets give ~20 acks a second per OTM). Was 3000.
+#define CAB_PEER_TIMEOUT_TICKS pdMS_TO_TICKS(1000)
 
 /*
  * BLE command worker: the BLE write callback runs on the NimBLE host task, and some commands wait
@@ -41,6 +43,10 @@
 #define CAB_ITEM_COMMAND            (0U)      /* an app command to handle */
 #define CAB_ITEM_EVENT              (1U)      /* a finished event line to send to the app (e.g. FOUND) */
 #define CAB_ITEM_PAIR_TIMEOUT       (2U)      /* pairing timed out: clean up, send PAIR ENDED TIMEOUT */
+#define CAB_ITEM_TICK               (3U)      /* periodic lamp check (STATUS events, stream, alerts) */
+
+#define CAB_TICK_MS                 (100U)    /* lamp check period */
+#define CAB_STATUS_STREAM_MS        (1000U)   /* STATUS ON: one line per lamp every 1 s (app_protocol.md 6) */
 
 static const char *TAG = "CAB_WIRELESS";
 
@@ -1079,6 +1085,95 @@ static void remove_all_lamps(void) {
     }
     reply_text("OK ALL");
 }
+
+/* ---------------------------------------------------------------------------
+ * Lamp check, every CAB_TICK_MS on the command worker (demo plan step 4):
+ * STATUS <MAC> events when a lamp goes online/offline or its feeds change, and the STATUS ON stream.
+ * ------------------------------------------------------------------------- */
+
+typedef struct {
+    bool    used;
+    bool    seen;      /* still a saved lamp at this check */
+    uint8_t mac[ESP_NOW_ETH_ALEN];
+    bool    online;
+    uint8_t feeds;
+} reported_lamp_t;
+
+static reported_lamp_t s_reported[APP_CONFIG_MAX_LAMPS];
+static bool s_status_stream = false;     /* STATUS ON */
+static uint32_t s_stream_ticks = 0U;
+
+/* What the app last heard about this lamp, or a free slot for it. NULL only if all slots are taken. */
+static reported_lamp_t *reported_for(const uint8_t mac[ESP_NOW_ETH_ALEN]) {
+    reported_lamp_t *free_slot = NULL;
+    for (uint32_t i = 0U; i < APP_CONFIG_MAX_LAMPS; i++) {
+        if (s_reported[i].used && (memcmp(s_reported[i].mac, mac, ESP_NOW_ETH_ALEN) == 0)) {
+            return &s_reported[i];
+        }
+        if (!s_reported[i].used && (free_slot == NULL)) {
+            free_slot = &s_reported[i];
+        }
+    }
+    return free_slot;
+}
+
+/* Feeds the app is told for this lamp: 0 until its first status report arrives. */
+static uint8_t heard_feeds(const uint8_t mac[ESP_NOW_ETH_ALEN]) {
+    static const uint8_t s_no_mac[ESP_NOW_ETH_ALEN] = { 0U, 0U, 0U, 0U, 0U, 0U };
+    trailer_status_t status;
+    if (cab_wireless_get_peer_status(mac, &status) &&
+        (memcmp(status.peer_mac, s_no_mac, ESP_NOW_ETH_ALEN) != 0)) {
+        return status.feeds;
+    }
+    return 0U;
+}
+
+static void check_lamps(void) {
+    for (uint32_t i = 0U; i < APP_CONFIG_MAX_LAMPS; i++) {
+        s_reported[i].seen = false;
+    }
+
+    s_stream_ticks++;
+    const bool stream_now = s_status_stream &&
+                            ((s_stream_ticks * CAB_TICK_MS) >= CAB_STATUS_STREAM_MS);
+    if (stream_now) {
+        s_stream_ticks = 0U;
+    }
+
+    const uint8_t count = app_config_lamp_count();
+    for (uint8_t i = 0U; i < count; i++) {
+        app_config_lamp_t lamp;
+        if (!app_config_get_lamp(i, &lamp)) {
+            continue;
+        }
+        reported_lamp_t *rep = reported_for(lamp.mac);
+        if (rep == NULL) {
+            continue;
+        }
+        const bool online = cab_wireless_peer_connected(lamp.mac);
+        const uint8_t feeds = heard_feeds(lamp.mac);
+        const bool changed = !rep->used || (rep->online != online) || (rep->feeds != feeds);
+
+        rep->used = true;
+        rep->seen = true;
+        (void)memcpy(rep->mac, lamp.mac, ESP_NOW_ETH_ALEN);
+        rep->online = online;
+        rep->feeds = feeds;
+
+        if (changed || stream_now) {
+            const esp_err_t err = send_status_line(&lamp);
+            if ((err == ESP_ERR_INVALID_STATE) && s_status_stream) {
+                s_status_stream = false;   /* no phone: the stream stops on disconnect (app_protocol.md 6) */
+            }
+        }
+    }
+
+    for (uint32_t i = 0U; i < APP_CONFIG_MAX_LAMPS; i++) {
+        if (!s_reported[i].seen) {
+            s_reported[i].used = false;   /* removed lamp: forget what was reported */
+        }
+    }
+}
 #endif /* ROLE_ICM */
 
 // from App over BLE
@@ -1212,8 +1307,17 @@ static void on_ble_cmd_recv(const char *cmd, uint16_t len) {
         case CAB_BLE_CMD_STATUS: {
             if ((msg.arg_count == 1U) && (strcmp(msg.args[0], "ON") == 0)) {
                 // start polling one line of status from OTMs
+#if defined(ROLE_ICM)
+                s_status_stream = true;
+                s_stream_ticks = 0U;
+                reply_text("OK STATUS");
+#endif
             } else if ((msg.arg_count == 1U) && (strcmp(msg.args[0], "OFF") == 0)) {
                 // stop polling status
+#if defined(ROLE_ICM)
+                s_status_stream = false;
+                reply_text("OK STATUS");
+#endif
             } else if (msg.arg_count == 0U) {
                 // polling status of all OTMs
 #if defined(ROLE_ICM)
@@ -1347,6 +1451,19 @@ static void post_to_worker(uint8_t kind, const char *text) {
     }
 }
 
+#if defined(ROLE_ICM) && !defined(UNIT_TEST)
+static esp_timer_handle_t s_tick_timer = NULL;
+static volatile bool s_tick_pending = false;   /* at most one tick waiting in the queue */
+
+static void tick_timer_cb(void *arg) {
+    (void)arg;
+    if (!s_tick_pending) {
+        s_tick_pending = true;
+        post_to_worker(CAB_ITEM_TICK, NULL);
+    }
+}
+#endif
+
 static void cab_cmd_task(void *arg) {
     (void)arg;
     cab_cmd_item_t item;
@@ -1367,6 +1484,12 @@ static void cab_cmd_task(void *arg) {
                 case CAB_ITEM_PAIR_TIMEOUT:
 #if defined(ROLE_ICM)
                     pairing_timed_out();
+#endif
+                    break;
+                case CAB_ITEM_TICK:
+#if defined(ROLE_ICM) && !defined(UNIT_TEST)
+                    s_tick_pending = false;
+                    check_lamps();
 #endif
                     break;
                 default:
@@ -1404,6 +1527,27 @@ esp_err_t cab_wireless_init(void) {
             return ESP_ERR_NO_MEM;
         }
     }
+
+#if defined(ROLE_ICM) && !defined(UNIT_TEST)
+    // Test builds run the lamp check on demand (cab_wireless_test_tick), so replies don't mix.
+    if (s_tick_timer == NULL) {
+        const esp_timer_create_args_t tick_args = {
+            .callback = tick_timer_cb,
+            .arg = NULL,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "cab_tick",
+            .skip_unhandled_events = true,
+        };
+        esp_err_t tick_err = esp_timer_create(&tick_args, &s_tick_timer);
+        if (tick_err == ESP_OK) {
+            tick_err = esp_timer_start_periodic(s_tick_timer, (uint64_t)CAB_TICK_MS * 1000ULL);
+        }
+        if (tick_err != ESP_OK) {
+            ESP_LOGE(TAG, "Lamp check timer failed: %s", esp_err_to_name(tick_err));
+            return tick_err;
+        }
+    }
+#endif
 
     esp_err_t ret = esp_netif_init();
     if (ret != ESP_OK) {
@@ -1660,9 +1804,10 @@ esp_err_t cab_wireless_send(comm_msg_type_t msg_type, const trailer_payload_t *p
     return overall_err;
 }
 
-/* Caller holds s_peers_lock. */
+/* Caller holds s_peers_lock. Online = heard (a packet or an ack) within CAB_PEER_TIMEOUT_TICKS. A single
+ * failed send (is_connected false) doesn't count: one lost packet must not flip a lamp offline. */
 static bool peer_connected_locked(uint8_t index, TickType_t now) {
-    return (s_peers[index].is_connected && ((now - s_peers[index].last_seen_tick) <= CAB_PEER_TIMEOUT_TICKS));
+    return ((now - s_peers[index].last_seen_tick) <= CAB_PEER_TIMEOUT_TICKS);
 }
 
 bool cab_wireless_peer_connected(const uint8_t *peer_mac) {
@@ -1764,5 +1909,11 @@ static void test_receive(const uint8_t *src_mac, uint8_t msg_type, const trailer
 void cab_wireless_test_receive(const uint8_t *src_mac, uint8_t msg_type, const trailer_payload_t *payload,
                                int8_t rssi) {
     test_receive(src_mac, msg_type, payload, rssi);
+}
+#endif
+
+#if defined(UNIT_TEST) && defined(ROLE_ICM)
+void cab_wireless_test_tick(void) {
+    check_lamps();
 }
 #endif

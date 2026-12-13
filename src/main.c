@@ -14,6 +14,7 @@
 #include "trailer_wireless.h"
 #include "light_outputs.h"
 #include "otm_pairing.h"
+#include "otm_status.h"
 #endif
 
 // If a required module fails to start, wait this long (so the error can be read on the serial
@@ -105,6 +106,8 @@ void app_main(void)
         restart_if_failed("Light callback", trailer_wireless_register_status_callback(on_light_state));
         // Saved ICM or pairing mode, PAIR_RESP / UNPAIR handling, the SW3 button (otm_pairing.c).
         restart_if_failed("Pairing", otm_pairing_init());
+        // Feeds and supercap: status to the ICM every 1 s and on change, POWER_LOST (otm_status.c).
+        restart_if_failed("Status reports", otm_status_init());
     #else
     #error "Neither ROLE_ICM nor ROLE_OTM defined. Select an appropriate build enviroment."
     #endif

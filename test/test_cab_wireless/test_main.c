@@ -463,6 +463,112 @@ static void test_remove_all(void)
 }
 
 /* ---------------------------------------------------------------------------
+ * Status events and link health (demo step 4). Lamp checks run only when the test calls
+ * cab_wireless_test_tick() (every 100 ms on the board).
+ * ------------------------------------------------------------------------- */
+
+static void status_line_for(const uint8_t mac[APP_CONFIG_MAC_LEN], const char *rest, char out[96])
+{
+    char text[18];
+    mac_text(mac, text);
+    (void)strcpy(out, "STATUS ");
+    (void)strcat(out, text);
+    (void)strcat(out, rest);
+}
+
+static void tick_expect(uint32_t count, const char *const *lines)
+{
+    icm_ble_test_clear_events();
+    cab_wireless_test_tick();
+    TEST_ASSERT_EQUAL_UINT32(count, icm_ble_test_event_count());
+    for (uint32_t i = 0U; i < count; i++) {
+        TEST_ASSERT_EQUAL_STRING(lines[i], icm_ble_test_event(i));
+    }
+}
+
+static void test_status_events_on_change(void)
+{
+    add_lamp(s_mac_left, TRAILER_SIGNAL_LEFT, "left");
+    TEST_ASSERT_EQUAL(ESP_OK, cab_wireless_add_peer(s_mac_left));
+    char line[96];
+
+    /* First check: the app hears about the lamp once. */
+    status_line_for(s_mac_left, " ONLINE - - - 0 - 0", line);
+    const char *first[] = { line };
+    tick_expect(1U, first);
+    tick_expect(0U, NULL);                                     /* nothing changed */
+
+    /* A status report with both feeds: an event with the new feeds, RSSI and cap voltage. */
+    trailer_payload_t payload;
+    (void)memset(&payload, 0, sizeof(payload));
+    payload.telemetry.feeds = (uint8_t)(COMM_FEED_A | COMM_FEED_B);
+    payload.telemetry.battery_mv = 4870U;
+    cab_wireless_test_receive(s_mac_left, COMM_MSG_TELEMTRY, &payload, -55);
+    status_line_for(s_mac_left, " ONLINE -55 AB - 4870 - 0", line);
+    const char *feeds[] = { line };
+    tick_expect(1U, feeds);
+
+    /* Feed B lost. */
+    payload.telemetry.feeds = (uint8_t)COMM_FEED_A;
+    cab_wireless_test_receive(s_mac_left, COMM_MSG_TELEMTRY, &payload, -55);
+    status_line_for(s_mac_left, " ONLINE -55 A - 4870 - 0", line);
+    const char *feed_b_lost[] = { line };
+    tick_expect(1U, feed_b_lost);
+
+    /* Nothing heard for over 1 s: offline (system_plan item 15). */
+    vTaskDelay(pdMS_TO_TICKS(1100));
+    status_line_for(s_mac_left, " OFFLINE -55 A - 4870 - 1", line);
+    const char *offline[] = { line };
+    tick_expect(1U, offline);
+
+    /* Heard again: online. */
+    cab_wireless_test_receive(s_mac_left, COMM_MSG_TELEMTRY, &payload, -55);
+    status_line_for(s_mac_left, " ONLINE -55 A - 4870 - 0", line);
+    const char *back[] = { line };
+    tick_expect(1U, back);
+}
+
+static void test_status_stream(void)
+{
+    expect_reply("STATUS ON", "OK STATUS");
+    uint32_t lines = 0U;
+    for (uint32_t i = 0U; i < 10U; i++) {                     /* 10 checks = 1 s */
+        icm_ble_test_clear_events();
+        cab_wireless_test_tick();
+        lines += icm_ble_test_event_count();
+    }
+    TEST_ASSERT_EQUAL_UINT32(1U, lines);                       /* one line per lamp per second */
+
+    expect_reply("STATUS OFF", "OK STATUS");
+    lines = 0U;
+    for (uint32_t i = 0U; i < 10U; i++) {
+        icm_ble_test_clear_events();
+        cab_wireless_test_tick();
+        lines += icm_ble_test_event_count();
+    }
+    TEST_ASSERT_EQUAL_UINT32(0U, lines);
+
+    TEST_ASSERT_EQUAL(ESP_OK, cab_wireless_remove_peer(s_mac_left));
+    TEST_ASSERT_EQUAL(ESP_OK, app_config_remove_all_lamps());
+    cab_wireless_test_tick();                                  /* forget the removed lamp */
+}
+
+static void test_one_lost_packet_stays_online(void)
+{
+    /* A failed send marks is_connected false, but a lamp is online until 1 s without being heard. */
+    uint8_t mac[APP_CONFIG_MAC_LEN] = { 0x24U, 0x0AU, 0xC4U, 0x00U, 0x00U, 0x30U };
+    TEST_ASSERT_EQUAL(ESP_OK, cab_wireless_add_peer(mac));
+    trailer_payload_t payload;
+    (void)memset(&payload, 0, sizeof(payload));
+    (void)cab_wireless_send_to(mac, COMM_MSG_LIGHT_DATA, &payload);   /* no OTM there: fails */
+    vTaskDelay(pdMS_TO_TICKS(100));
+    TEST_ASSERT_TRUE(cab_wireless_peer_connected(mac));
+    vTaskDelay(pdMS_TO_TICKS(1000));
+    TEST_ASSERT_FALSE(cab_wireless_peer_connected(mac));
+    TEST_ASSERT_EQUAL(ESP_OK, cab_wireless_remove_peer(mac));
+}
+
+/* ---------------------------------------------------------------------------
  * Peer list
  * ------------------------------------------------------------------------- */
 
@@ -654,6 +760,10 @@ void app_main(void)
     RUN_TEST(test_cancel_ends_pairing);
     RUN_TEST(test_remove);
     RUN_TEST(test_remove_all);
+
+    RUN_TEST(test_status_events_on_change);
+    RUN_TEST(test_status_stream);
+    RUN_TEST(test_one_lost_packet_stays_online);
 
     RUN_TEST(test_peers_add_remove);
     RUN_TEST(test_peers_limit_20);

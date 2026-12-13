@@ -129,5 +129,11 @@ void cab_wireless_test_command(const char *cmd);
  */
 void cab_wireless_test_receive(const uint8_t *src_mac, uint8_t msg_type, const trailer_payload_t *payload,
                                int8_t rssi);
+
+/**
+ * @brief Test-only hook: run one lamp check (STATUS events, STATUS ON stream) on the calling task. Test
+ *        builds don't start the 100 ms check timer, so the checks run only when a test asks.
+ */
+void cab_wireless_test_tick(void);
 #endif
 

@@ -137,8 +137,8 @@ What has to be built so the app, the ICM and two OTMs work together for the demo
     3. If the number matches, run the size and checksum checks as today.
     4. Never act on a mismatched packet's contents. The OTM still ignores light packets with the
        wrong number and holds its last state (system_plan item 23).
-    - Decided 2026-12-13 (decision 7 below): the alarm is raised only from the OTM's boot / pairing
-      message. Other packets with a different number are dropped, not alarmed on.
+    - Decided 2026-12-13 (decision 7 below, changed the same day): the alarm is raised from any packet
+      a paired OTM sends with a different protocol number; the packet itself is never acted on.
   - **The app already handles all of these:** `constants.ts`, `describe.ts`, `messages.ts`,
     `TrailerStatus.tsx` and `notifications/history.ts` at app `main` `7619704`. No app work is
     needed.
@@ -162,7 +162,7 @@ What has to be built so the app, the ICM and two OTMs work together for the demo
 | 5 | `UNPLUGGED` vs `LAMP_POWER_LOST` | Raise `LAMP_POWER_LOST` at the first report. If every other heard lamp reports within 2 s, clear those and raise one `UNPLUGGED` |
 | 6a | Urgent beep | Fast pulsing for 3 s (150 ms on / 100 ms off), repeated about every 30 s for 5 min (system_plan item 17) |
 | 6b | Silenced critical alert | Stays quiet for 5 min, then sounds again until fixed |
-| 7 | When `VERSION_MISMATCH` is checked | Only on the OTM's boot / pairing message (the one from decision 2). Packets with a different protocol number are still ignored, never acted on |
+| 7 | When `VERSION_MISMATCH` is checked | **Changed 2026-12-13:** from any packet a paired OTM sends with a different protocol number. The packet is still never acted on. First decided as "only the boot / pairing message", but a packet from another layout can't be recognized as the boot message: only bytes 0 (ID) and 2 (protocol number) are fixed across layouts, not the message type |
 | 8 | Resetting OTMs between rehearsals | Both: a new `UNPAIR` ESP-NOW message sent on `REMOVE`, and the OTM's SW3 button (GPIO40) clearing its pairing |
 | 9 | Lamp fault | Left out of the demo firmware for now. The datasheet review and the hardware issues it found are in the doc "OTM lamp driver review (TPS4H160B-Q1)": https://claude.ai/artifact/Q7azL8rKiMihjmKSgFudFM |
 | 10 | iOS build: development or preview | **OPEN** |
@@ -335,6 +335,13 @@ Agreed 2026-12-13.
      pairing when the phone disconnects. Tests: `docs/tests/pairing.md`.
 4. **Status and link health, then alerts with the buzzer, LED and SW3.** Most alerts depend on the
    OTM's 1 s status reports.
+   - **4a, status and link health: built 2026-12-13** (compiles; not yet tested on hardware). OTM
+     (`otm_status.c`): feeds A/B and the supercap read every 10 ms (9 V / 6 V thresholds), a status
+     report every 1 s and at once when a feed changes; with both feeds gone (POWER_LOST) it resends
+     every 20 ms until the ICM's radio acknowledges one. ICM: a lamp is offline after 1 s without being
+     heard (`CAB_PEER_TIMEOUT_TICKS` 3 s → 1 s; one failed send no longer counts); a check every
+     100 ms sends `STATUS <MAC> …` to the app when a lamp's online state or feeds change; `STATUS ON` /
+     `OFF` stream one line per lamp every 1 s. Tests: `docs/tests/status.md`.
 5. Rehearse with the phone connected. BLE and ESP-NOW share one radio, so watch for lamp lag.
 
 The rest can be split at the team meeting: each item depends only on the foundation and the item
