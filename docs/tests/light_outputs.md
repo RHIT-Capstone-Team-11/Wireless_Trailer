@@ -7,16 +7,17 @@ Code: `src/light_outputs.c` · Tests: `test/test_light_outputs/test_main.c`
 
 - ESP32-S3 dev board (`esp32-s3-devkitc-1`) and USB cable
 - 2 jumper wires
-- Optional: 2 LEDs + 2 × ~330 Ω resistors, to watch the outputs
+- Optional: 3 LEDs + 3 × ~330 Ω resistors, to watch the outputs
 
 ## Wiring
 
 | From (output) | To (read-back input) | Signal |
 |---|---|---|
-| GPIO4 | GPIO8 | Running output |
-| GPIO5 | GPIO9 | Stop/turn output |
+| GPIO11 | GPIO1 | Running output |
+| GPIO12 | GPIO2 | Right stop/turn output |
+| GPIO13 | GPIO14 | Left stop/turn output |
 
-Optional LEDs: GPIO4 → resistor → LED → GND, and the same for GPIO5.
+Optional LEDs: GPIO11 → resistor → LED → GND, and the same for GPIO12 and GPIO13.
 The backup output is not connected (`LIGHT_OUTPUT_PIN_BACKUP = -1`), so it isn't tested on pins.
 
 ## Run the automated tests
@@ -47,10 +48,10 @@ What the tests cover:
 
 While `pio test -e otm_test` runs, watch the LEDs:
 
-- [ ] Both LEDs off right after the tests start
-- [ ] During the identify tests, both LEDs blink together at about 2 per second
+- [ ] All LEDs off right after the tests start
+- [ ] During the identify tests, all LEDs blink together at about 2 per second
 - [ ] During the timeout test, the LEDs blink for about a minute, then stop on their own
-- [ ] After the timeout, the GPIO5 LED stays on and the GPIO4 LED stays off
+- [ ] After the timeout, the GPIO13 (left) LED stays on and the GPIO11 and GPIO12 LEDs stay off
 
 ## If a test fails
 

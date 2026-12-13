@@ -6,12 +6,50 @@
 #include "esp_log.h"
 #include "esp_now.h"
 #include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
 #include "icm_ble.h"
+#include "text_line.h"
 
 #define CAB_MAX_PEERS    20U
 #define CAB_PEER_TIMEOUT_TICKS pdMS_TO_TICKS(3000)
 
+/*
+ * BLE command worker: the BLE write callback runs on the NimBLE host task, and some commands wait
+ * for an OTM (LABEL up to 15 s), so each command is copied into a queue and handled on its own task.
+ * The app sends one command at a time (app_protocol.md 5.2), so a short queue is enough.
+ */
+#define CAB_CMD_QUEUE_LEN           (4U)
+#define CAB_CMD_TASK_STACK_BYTES    (4096U)   /* ESP-IDF stack sizes are in bytes. Not measured yet */
+#define CAB_CMD_TASK_PRIORITY       (5U)      /* below the vehicle_inputs sampling task (10) */
+#define CAB_REPLY_RETRIES           (3U)      /* a notify can fail while BLE buffers are full */
+#define CAB_REPLY_RETRY_DELAY_MS    (20U)
+
 static const char *TAG = "CAB_WIRELESS";
+
+/*
+ * s_peers, s_peer_count and the temporary pairing list are used by the Wi-Fi task (ESP-NOW callbacks)
+ * and by other tasks (BLE command worker, light sender), so every access holds s_peers_lock.
+ * Callbacks to the user (s_pair_cb, s_status_cb) are called after the lock is released.
+ */
+static SemaphoreHandle_t s_peers_lock = NULL;
+static StaticSemaphore_t s_peers_lock_buffer;   /* static: no heap allocation */
+
+static void peers_lock(void) {
+    /* NULL only before cab_wireless_init(), when no other task can use the peers yet. */
+    if (s_peers_lock != NULL) {
+        /* portMAX_DELAY waits forever, so the take always succeeds; result intentionally unused. */
+        (void)xSemaphoreTake(s_peers_lock, portMAX_DELAY);
+    }
+}
+
+static void peers_unlock(void) {
+    if (s_peers_lock != NULL) {
+        (void)xSemaphoreGive(s_peers_lock);
+    }
+}
 
 typedef struct {
     uint8_t mac[ESP_NOW_ETH_ALEN];
@@ -61,6 +99,7 @@ static void on_data_sent(const esp_now_send_info_t *tx_info, esp_now_send_status
     if (mac_addr == NULL) {
         return;
     }
+    peers_lock();
     for (uint8_t i = 0U; i < s_peer_count; i++) {
         if (memcmp(s_peers[i].mac, mac_addr, ESP_NOW_ETH_ALEN) == 0) {
             s_peers[i].is_connected = (status == ESP_NOW_SEND_SUCCESS);
@@ -70,25 +109,41 @@ static void on_data_sent(const esp_now_send_info_t *tx_info, esp_now_send_status
             break;
         }
     }
+    peers_unlock();
 }
 
 // from OTM
 static void on_data_recv(const esp_now_recv_info_t *recv_info, const uint8_t *data, int data_len) {
-    if ((recv_info == NULL) || (data == NULL) || (data_len != (int)sizeof(trailer_message_t))) {
-        ESP_LOGW(TAG, "Recieved invalid message");
+    if (recv_info == NULL) {
         return;
     }
 
-    const trailer_message_t *msg = (const trailer_message_t *)data;
-    if (!comm_validate_message(msg)) {
+    // Header first (system_plan item 23): another protocol version is reported, not just dropped.
+    uint8_t rx_version = 0U;
+    const comm_rx_check_t check = comm_check_received(data, data_len, &rx_version);
+    if (check == COMM_RX_VERSION_MISMATCH) {
+        // VERSION_MISMATCH is raised from the OTM's BOOT_INFO only (demo_plan.md, firmware decision 7).
+        ESP_LOGW(TAG, "Ignored packet with protocol 0x%02X (this ICM: 0x%02X)",
+                 (unsigned int)rx_version, (unsigned int)COMM_PROTOCAL_VERSION);
+        return;
+    }
+    if (check != COMM_RX_OK) {
         ESP_LOGW(TAG, "Recieved invalid or corrupted packet");
         return;
     }
 
+    const trailer_message_t *msg = (const trailer_message_t *)data;
     const uint8_t *src_mac = recv_info->src_addr;
 
     bool in_temp = false;
 
+    // Set under the lock, called after it is released.
+    bool call_pair_cb = false;
+    bool call_status_cb = false;
+    trailer_status_t status_copy;
+    (void)memset(&status_copy, 0, sizeof(status_copy));
+
+    peers_lock();
     switch (msg->msg_type) {
 
         case COMM_MSG_PAIR_REQ: { //From OTM
@@ -131,10 +186,8 @@ static void on_data_recv(const esp_now_recv_info_t *recv_info, const uint8_t *da
                         break;
                     }
                 }
-                
-                if (s_pair_cb != NULL) {
-                    s_pair_cb(src_mac, msg->payload.pair_info.trailer_index);
-                }
+
+                call_pair_cb = (s_pair_cb != NULL);
             }
             break;
         }
@@ -147,21 +200,29 @@ static void on_data_recv(const esp_now_recv_info_t *recv_info, const uint8_t *da
                     (void)memcpy(s_peers[i].last_status.peer_mac, src_mac, ESP_NOW_ETH_ALEN);
                     s_peers[i].last_status.bulb_fault_detected = msg->payload.telemetry.lamp_fault; // may need inverted
                     s_peers[i].last_status.battery_mv = msg->payload.telemetry.battery_mv;
+                    s_peers[i].last_status.feeds = msg->payload.telemetry.feeds;
                     s_peers[i].last_status.rssi = (recv_info->rx_ctrl != NULL) ? recv_info->rx_ctrl->rssi : 0;
 
-                    if (s_status_cb != NULL) {
-                        s_status_cb(&s_peers[i].last_status); 
-                    }
+                    status_copy = s_peers[i].last_status;
+                    call_status_cb = (s_status_cb != NULL);
                     break;
                 }
             }
         break;
-        }  
+        }
 
         default: {
             ESP_LOGW(TAG, "Unknown message type: 0x%02X", msg->msg_type);
             break;
         }
+    }
+    peers_unlock();
+
+    if (call_pair_cb) {
+        s_pair_cb(src_mac, msg->payload.pair_info.trailer_index);
+    }
+    if (call_status_cb) {
+        s_status_cb(&status_copy);
     }
 }
 
@@ -359,7 +420,40 @@ static bool parse_mac_str(const char *mac_str, uint8_t out_mac[ESP_NOW_ETH_ALEN]
     return true;
 }
 
+/*
+ * Send one reply or event line to the app. Retries briefly when the BLE stack can't take it yet
+ * (e.g. right after a burst of lines); gives up at once if no phone is connected and subscribed.
+ */
+static esp_err_t ble_send_line(const text_line_t *line) {
+    if (!text_line_is_ok(line)) {
+        ESP_LOGE(TAG, "Reply too long or empty, not sent");
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    esp_err_t err = ESP_FAIL;
+    for (uint32_t attempt = 0U; attempt < CAB_REPLY_RETRIES; attempt++) {
+        err = icm_ble_send_event(line->text);
+        if ((err == ESP_OK) || (err == ESP_ERR_INVALID_STATE) || (err == ESP_ERR_INVALID_ARG) ||
+            (err == ESP_ERR_INVALID_SIZE)) {
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(CAB_REPLY_RETRY_DELAY_MS));
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Reply \"%s\" not sent: %s", line->text, esp_err_to_name(err));
+    }
+    return err;
+}
+
+/* Reply ERR <command> <reason> (app_protocol.md 9). */
+static void ble_reply_err(const char *command, const char *reason) {
+    text_line_t line;
+    text_line_err(&line, command, reason);
+    (void)ble_send_line(&line);   /* failure already logged; nothing else to do */
+}
+
 // from App over BLE
+// Called by the command worker task (cab_cmd_task), one command at a time; queue_ble_cmd() feeds it.
 static void on_ble_cmd_recv(const char *cmd, uint16_t len) {
     cab_ble_msg_t msg;
     if (!parse_ble_ascii_msg(cmd, len, &msg)) {
@@ -472,6 +566,7 @@ static void on_ble_cmd_recv(const char *cmd, uint16_t len) {
         }
 
         case CAB_BLE_CMD_UNKNOWN: {
+            ble_reply_err(msg.keyword, "UNKNOWN");
             break;
         }
 
@@ -517,14 +612,83 @@ static void on_ble_cmd_recv(const char *cmd, uint16_t len) {
             const esp_err_t ret = cab_wireless_add_peer(src_mac);
             if (ret != ESP_OK) {
                 ESP_LOGE(TAG, "Failed to add peer: %s", esp_err_to_name(ret));
-            } 
+            }
 
 */
+}
+
+/* ---------------------------------------------------------------------------
+ * BLE command worker (queue + task, all static: no heap)
+ * ------------------------------------------------------------------------- */
+
+typedef struct {
+    char     text[CAB_BLE_CMD_MAX_LEN + 1U];   /* NUL-terminated */
+    uint16_t len;
+} cab_cmd_item_t;
+
+static QueueHandle_t s_cmd_queue = NULL;
+static StaticQueue_t s_cmd_queue_buffer;
+static uint8_t       s_cmd_queue_storage[CAB_CMD_QUEUE_LEN * sizeof(cab_cmd_item_t)];
+static StaticTask_t  s_cmd_task_buffer;
+static StackType_t   s_cmd_task_stack[CAB_CMD_TASK_STACK_BYTES];
+
+// Registered with icm_ble. Runs on the NimBLE host task: copy the command and return at once;
+// cab_cmd_task then passes it to on_ble_cmd_recv().
+static void queue_ble_cmd(const char *cmd, uint16_t len) {
+    if ((cmd == NULL) || (len == 0U) || (len > CAB_BLE_CMD_MAX_LEN) || (s_cmd_queue == NULL)) {
+        ESP_LOGW(TAG, "Ignored empty or over-long BLE command");
+        return;
+    }
+
+    cab_cmd_item_t item;
+    (void)memcpy(item.text, cmd, (size_t)len);
+    item.text[len] = '\0';
+    item.len = len;
+
+    if (xQueueSend(s_cmd_queue, &item, 0U) != pdTRUE) {
+        // The app waits for each reply, so this means it sent without waiting.
+        ESP_LOGW(TAG, "BLE command queue full, dropped: %s", item.text);
+    }
+}
+
+static void cab_cmd_task(void *arg) {
+    (void)arg;
+    cab_cmd_item_t item;
+
+    for (;;) {
+        if (xQueueReceive(s_cmd_queue, &item, portMAX_DELAY) == pdTRUE) {
+            on_ble_cmd_recv(item.text, item.len);
+        }
+    }
 }
 
 esp_err_t cab_wireless_init(void) {
     (void)memset(s_peers, 0, sizeof(s_peers));
     s_peer_count = 0U;
+
+    if (s_peers_lock == NULL) {
+        s_peers_lock = xSemaphoreCreateMutexStatic(&s_peers_lock_buffer);
+        if (s_peers_lock == NULL) {
+            ESP_LOGE(TAG, "Peer lock create failed");
+            return ESP_ERR_NO_MEM;
+        }
+    }
+
+    if (s_cmd_queue == NULL) {
+        s_cmd_queue = xQueueCreateStatic(CAB_CMD_QUEUE_LEN, sizeof(cab_cmd_item_t),
+                                         s_cmd_queue_storage, &s_cmd_queue_buffer);
+        if (s_cmd_queue == NULL) {
+            ESP_LOGE(TAG, "BLE command queue create failed");
+            return ESP_ERR_NO_MEM;
+        }
+        const TaskHandle_t task = xTaskCreateStatic(cab_cmd_task, "cab_cmd", CAB_CMD_TASK_STACK_BYTES,
+                                                    NULL, CAB_CMD_TASK_PRIORITY, s_cmd_task_stack,
+                                                    &s_cmd_task_buffer);
+        if (task == NULL) {
+            ESP_LOGE(TAG, "BLE command task create failed");
+            return ESP_ERR_NO_MEM;
+        }
+    }
 
     esp_err_t ret = esp_netif_init();
     if (ret != ESP_OK) {
@@ -589,7 +753,7 @@ esp_err_t cab_wireless_init(void) {
         return ret;
     }
 
-    ret = icm_ble_register_cmd_cb(on_ble_cmd_recv);
+    ret = icm_ble_register_cmd_cb(queue_ble_cmd);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "icm_ble_register_cmd_cb failed: %s", esp_err_to_name(ret));
         return ret;
@@ -651,39 +815,53 @@ esp_err_t cab_wireless_add_peer(const uint8_t *peer_mac) {
         return ESP_ERR_INVALID_ARG;
     }
 
+    esp_err_t ret = ESP_OK;
+    bool added = false;
+    uint8_t total = 0U;
+
+    peers_lock();
+    bool known = false;
     for (uint8_t i = 0U; i < s_peer_count; i++) {
         if (memcmp(s_peers[i].mac, peer_mac, ESP_NOW_ETH_ALEN) == 0) {
-            return ESP_OK;
+            known = true;
+            break;
         }
     }
 
-    if (s_peer_count >= CAB_MAX_PEERS) {
-        ESP_LOGE(TAG, "Max peers reached (%u)", CAB_MAX_PEERS);
-        return ESP_ERR_NO_MEM;
+    if (!known) {
+        if (s_peer_count >= CAB_MAX_PEERS) {
+            ESP_LOGE(TAG, "Max peers reached (%u)", CAB_MAX_PEERS);
+            ret = ESP_ERR_NO_MEM;
+        } else {
+            esp_now_peer_info_t peer_info;
+            (void)memset(&peer_info, 0, sizeof(peer_info));
+            (void)memcpy(peer_info.peer_addr, peer_mac, ESP_NOW_ETH_ALEN);
+            peer_info.channel = CAB_WIRELESS_WIFI_CHANNEL;
+            peer_info.ifidx = WIFI_IF_STA;
+            peer_info.encrypt = false;
+
+            ret = esp_now_add_peer(&peer_info);
+            if ((ret != ESP_OK) && (ret != ESP_ERR_ESPNOW_EXIST)) {
+                ESP_LOGE(TAG, "esp_now_add_peer failed: %s", esp_err_to_name(ret));
+            } else {
+                ret = ESP_OK;
+                (void)memcpy(s_peers[s_peer_count].mac, peer_mac, ESP_NOW_ETH_ALEN);
+                s_peers[s_peer_count].is_paired = true;
+                s_peers[s_peer_count].is_connected = true;
+                s_peers[s_peer_count].last_seen_tick = xTaskGetTickCount();
+                s_peer_count++;
+                added = true;
+                total = s_peer_count;
+            }
+        }
     }
+    peers_unlock();
 
-    esp_now_peer_info_t peer_info;
-    (void)memset(&peer_info, 0, sizeof(peer_info));
-    (void)memcpy(peer_info.peer_addr, peer_mac, ESP_NOW_ETH_ALEN);
-    peer_info.channel = CAB_WIRELESS_WIFI_CHANNEL;
-    peer_info.ifidx = WIFI_IF_STA;
-    peer_info.encrypt = false;
-
-    esp_err_t ret = esp_now_add_peer(&peer_info);
-    if ((ret != ESP_OK) && (ret != ESP_ERR_ESPNOW_EXIST)) {
-        ESP_LOGE(TAG, "esp_now_add_peer failed: %s", esp_err_to_name(ret));
-        return ret;
+    if (added) {
+        ESP_LOGI(TAG, "Peer added: %02X:%02X:%02X:%02X:%02X:%02X (total: %u)",
+                 peer_mac[0], peer_mac[1], peer_mac[2], peer_mac[3], peer_mac[4], peer_mac[5], total);
     }
-
-    (void)memcpy(s_peers[s_peer_count].mac, peer_mac, ESP_NOW_ETH_ALEN);
-    s_peers[s_peer_count].is_paired = true;
-    s_peers[s_peer_count].is_connected = true;
-    s_peers[s_peer_count].last_seen_tick = xTaskGetTickCount();
-    s_peer_count++;
-
-    ESP_LOGI(TAG, "Peer added: %02X:%02X:%02X:%02X:%02X:%02X (total: %u)",
-             peer_mac[0], peer_mac[1], peer_mac[2], peer_mac[3], peer_mac[4], peer_mac[5], s_peer_count);
-    return ESP_OK;
+    return ret;
 }
 
 esp_err_t cab_wireless_remove_peer(const uint8_t *peer_mac)
@@ -691,6 +869,10 @@ esp_err_t cab_wireless_remove_peer(const uint8_t *peer_mac)
     if (peer_mac == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
+
+    esp_err_t result = ESP_ERR_NOT_FOUND;
+
+    peers_lock();
     for (uint8_t i = 0U; i < s_peer_count; i++) {
         if (memcmp(s_peers[i].mac, peer_mac, ESP_NOW_ETH_ALEN) == 0) {
             esp_err_t ret = esp_now_del_peer(peer_mac);
@@ -701,16 +883,24 @@ esp_err_t cab_wireless_remove_peer(const uint8_t *peer_mac)
                 s_peers[j] = s_peers[j + 1U];
             }
             s_peer_count--;
-            ESP_LOGI(TAG, "Peer removed: %02X:%02X:%02X:%02X:%02X:%02X",
-                     peer_mac[0], peer_mac[1], peer_mac[2], peer_mac[3], peer_mac[4], peer_mac[5]);
-            return ESP_OK;
+            result = ESP_OK;
+            break;
         }
     }
-    return ESP_ERR_NOT_FOUND;
+    peers_unlock();
+
+    if (result == ESP_OK) {
+        ESP_LOGI(TAG, "Peer removed: %02X:%02X:%02X:%02X:%02X:%02X",
+                 peer_mac[0], peer_mac[1], peer_mac[2], peer_mac[3], peer_mac[4], peer_mac[5]);
+    }
+    return result;
 }
 
 uint8_t cab_wireless_peer_count(void) {
-    return s_peer_count;
+    peers_lock();
+    const uint8_t count = s_peer_count;
+    peers_unlock();
+    return count;
 }
 
 esp_err_t cab_wireless_send_to(const uint8_t *peer_mac, comm_msg_type_t msg_type, const trailer_payload_t *payload)
@@ -735,12 +925,19 @@ esp_err_t cab_wireless_send(comm_msg_type_t msg_type, const trailer_payload_t *p
     if (payload == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
-    if (s_peer_count == 0U) {
-        return ESP_OK;
+
+    // Copy the MACs under the lock, send outside it: the send callback (Wi-Fi task) takes the lock too.
+    uint8_t macs[CAB_MAX_PEERS][ESP_NOW_ETH_ALEN];
+    peers_lock();
+    const uint8_t count = s_peer_count;
+    for (uint8_t i = 0U; i < count; i++) {
+        (void)memcpy(macs[i], s_peers[i].mac, ESP_NOW_ETH_ALEN);
     }
+    peers_unlock();
+
     esp_err_t overall_err = ESP_OK;
-    for (uint8_t i = 0U; i < s_peer_count; i++) {
-        esp_err_t err = cab_wireless_send_to(s_peers[i].mac, msg_type, payload);
+    for (uint8_t i = 0U; i < count; i++) {
+        esp_err_t err = cab_wireless_send_to(macs[i], msg_type, payload);
         if (err != ESP_OK) {
             overall_err = err;
         }
@@ -748,41 +945,54 @@ esp_err_t cab_wireless_send(comm_msg_type_t msg_type, const trailer_payload_t *p
     return overall_err;
 }
 
+/* Caller holds s_peers_lock. */
+static bool peer_connected_locked(uint8_t index, TickType_t now) {
+    return (s_peers[index].is_connected && ((now - s_peers[index].last_seen_tick) <= CAB_PEER_TIMEOUT_TICKS));
+}
+
 bool cab_wireless_peer_connected(const uint8_t *peer_mac) {
     if (peer_mac == NULL) {
         return false;
     }
-    TickType_t now = xTaskGetTickCount();
+    bool connected = false;
+    const TickType_t now = xTaskGetTickCount();
+    peers_lock();
     for (uint8_t i = 0U; i < s_peer_count; i++) {
         if (memcmp(s_peers[i].mac, peer_mac, ESP_NOW_ETH_ALEN) == 0) {
-            return (s_peers[i].is_connected && ((now - s_peers[i].last_seen_tick) <= CAB_PEER_TIMEOUT_TICKS));
+            connected = peer_connected_locked(i, now);
+            break;
         }
     }
-    return false;
+    peers_unlock();
+    return connected;
 }
 
 bool cab_wireless_all_connected(void) {
-    if (s_peer_count == 0U) {
-        return false;
+    const TickType_t now = xTaskGetTickCount();
+    peers_lock();
+    bool all = (s_peer_count > 0U);
+    for (uint8_t i = 0U; all && (i < s_peer_count); i++) {
+        all = peer_connected_locked(i, now);
     }
-    for (uint8_t i = 0U; i < s_peer_count; i++) {
-        if (!cab_wireless_peer_connected(s_peers[i].mac)) {
-            return false;
-        }
-    }
-    return true;
+    peers_unlock();
+    return all;
 }
 
 bool cab_wireless_get_peer_status(const uint8_t *peer_mac, trailer_status_t *out_status) {
     if ((peer_mac == NULL) || (out_status == NULL)) {
         return false;
     }
+    bool found = false;
+    peers_lock();
     for (uint8_t i = 0U; i < s_peer_count; i++) {
         if (memcmp(s_peers[i].mac, peer_mac, ESP_NOW_ETH_ALEN) == 0) {
             (void)memcpy(out_status, &s_peers[i].last_status, sizeof(trailer_status_t));
-            return true;
+            found = true;
+            break;
         }
     }
-    return false;
+    peers_unlock();
+    return found;
 }
+
 

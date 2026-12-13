@@ -27,6 +27,7 @@ sdkconfig.ci
 sdkconfig
 sdkconfig.*
 !sdkconfig.defaults
+!sdkconfig.defaults.icm
 
 # Arduino IDE build files
 applet/

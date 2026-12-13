@@ -3,8 +3,8 @@
  *
  * Bench wiring (see docs/tests/vehicle_inputs.md): a jumper from a spare output straight to each
  * input pin, so the input sees a clean 0 V (off) or 3.3 V (on):
- *   GPIO11 (TEST_DRIVE_PIN_LEFT)    -> jumper -> GPIO5 (VEHICLE_INPUT_PIN_LEFT)
- *   GPIO12 (TEST_DRIVE_PIN_RIGHT)   -> jumper -> GPIO3 (VEHICLE_INPUT_PIN_RIGHT)
+ *   GPIO11 (TEST_DRIVE_PIN_LEFT)    -> jumper -> GPIO10 (VEHICLE_INPUT_PIN_LEFT)
+ *   GPIO12 (TEST_DRIVE_PIN_RIGHT)   -> jumper -> GPIO9 (VEHICLE_INPUT_PIN_RIGHT)
  *   GPIO13 (TEST_DRIVE_PIN_RUNNING) -> jumper -> GPIO4 (VEHICLE_INPUT_PIN_PARK)
  * Breadboard dividers can stay in place (jumper to the pin itself, not through the 56k); keep the
  * bench PSU off or at 0 V while these tests run.

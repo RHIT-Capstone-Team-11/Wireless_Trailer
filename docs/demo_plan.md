@@ -137,8 +137,8 @@ What has to be built so the app, the ICM and two OTMs work together for the demo
     3. If the number matches, run the size and checksum checks as today.
     4. Never act on a mismatched packet's contents. The OTM still ignores light packets with the
        wrong number and holds its last state (system_plan item 23).
-    - Open: whether one bad packet is enough, or a few in a row, so a corrupted byte can't raise a
-      false critical alarm.
+    - Decided 2026-12-13 (decision 7 below): the alarm is raised only from the OTM's boot / pairing
+      message. Other packets with a different number are dropped, not alarmed on.
   - **The app already handles all of these:** `constants.ts`, `describe.ts`, `messages.ts`,
     `TrailerStatus.tsx` and `notifications/history.ts` at app `main` `7619704`. No app work is
     needed.
@@ -146,9 +146,26 @@ What has to be built so the app, the ICM and two OTMs work together for the demo
     - `UNPLUGGED`, `LAMP_POWER_LOST` and `FEED_LOST`: the schematic's supercap and feed sense
       circuits on each OTM (see decision 2). `FEED_LOST` needs two separately switched feeds.
     - `LAMP_FAULT`: the lamp driver's fault line, `ST3_FAULT_N` on GPIO18 (see Hardware check).
+      **Left out of the demo for now** (decision 9 below).
     - `VERSION_MISMATCH`: flash one OTM with a different protocol version.
     - `LINK_LOST`, `LAMP_SILENT`, `LAMPS_MISSING`: unplug OTMs, or power them off before the ICM
       starts. No extra hardware.
+
+### Firmware decisions (2026-12-13)
+
+| # | Decision | Choice |
+|---|---|---|
+| 1 | Where the Bluetooth config goes | ICM-only defaults file, `sdkconfig.defaults.icm`, loaded by `[env:icm]` (F1). The PlatformIO hook is unverified |
+| 2 | Firmware version from the OTM | Not in the 1 s status. The OTM sends it in a message at boot and at pairing, and the ICM keeps it for the `STATUS` line's `FW` field |
+| 3 | `POWER_LOST` acknowledgment | The ESP-NOW radio ack: the OTM stops resending once a `POWER_LOST` send reports success. No new message type |
+| 4 | Feed present / absent | On above 9 V, off below 6 V (1.17 V / 0.78 V at the pin). **For now:** mark them in `board_config.h` to tune later |
+| 5 | `UNPLUGGED` vs `LAMP_POWER_LOST` | Raise `LAMP_POWER_LOST` at the first report. If every other heard lamp reports within 2 s, clear those and raise one `UNPLUGGED` |
+| 6a | Urgent beep | Fast pulsing for 3 s (150 ms on / 100 ms off), repeated about every 30 s for 5 min (system_plan item 17) |
+| 6b | Silenced critical alert | Stays quiet for 5 min, then sounds again until fixed |
+| 7 | When `VERSION_MISMATCH` is checked | Only on the OTM's boot / pairing message (the one from decision 2). Packets with a different protocol number are still ignored, never acted on |
+| 8 | Resetting OTMs between rehearsals | Both: a new `UNPAIR` ESP-NOW message sent on `REMOVE`, and the OTM's SW3 button (GPIO40) clearing its pairing |
+| 9 | Lamp fault | Left out of the demo firmware for now. The datasheet review and the hardware issues it found are in the doc "OTM lamp driver review (TPS4H160B-Q1)": https://claude.ai/artifact/Q7azL8rKiMihjmKSgFudFM |
+| 10 | iOS build: development or preview | **OPEN** |
 
 ### App
 
@@ -279,12 +296,29 @@ What has to be built so the app, the ICM and two OTMs work together for the demo
 
 ## Order
 
-1. **F1, F2 and the F3 replies** (with `LIST 0`). The app should connect and show "no lamps", which
-   proves BLE end to end.
-2. **F6.** Check that the OTMs follow the ICM inputs, using jumpers.
-3. **F5 pairing**, then **F7 and A4**.
-4. **F8 alerts**, after the OTM 1 s status reports (decision 2), which most alerts depend on.
+Agreed 2026-12-13.
+
+0. **Foundation, built 2026-12-13** (compiles; not yet tested on hardware):
+   - Bluetooth on for the ICM only (`sdkconfig.defaults.icm`).
+   - BLE command queue and worker task, with reply helpers (`text_line.c`). Unknown commands get
+     `ERR <CMD> UNKNOWN`.
+   - Protocol 0x03: `signals` in `pair_info`, `feeds` in the status, the `BOOT_INFO` and `UNPAIR`
+     message types, and a header-first version check (`comm_check_received`).
+   - Pins in `board_config.h`, with the OTM's right and left stop/turn outputs split in
+     `light_outputs`.
+   - A lock on the ICM's peer list.
+1. **The connect-sequence replies** (`VERSION`, `TIME`, `LIST`, `ALERTS`, `STATUS`). The app should
+   connect and show "no lamps", which proves BLE end to end.
+2. **The OTM's `main.c` (boot, light callback) and the ICM's light sender.** The OTM lamps follow
+   the ICM's buttons.
+3. **Pairing on both sides** (`FOUND`, `FLASH`, `LABEL`, `PAIR_RESP`/`PAIR_ACK`, `BOOT_INFO`), plus
+   `REMOVE`/`UNPAIR` and the OTM's button for rehearsal resets.
+4. **Status and link health, then alerts with the buzzer, LED and SW3.** Most alerts depend on the
+   OTM's 1 s status reports.
 5. Rehearse with the phone connected. BLE and ESP-NOW share one radio, so watch for lamp lag.
+
+The rest can be split at the team meeting: each item depends only on the foundation and the item
+before it.
 
 If pairing slips, a `DEMO_MODE`-only way to add the two OTMs by MAC would keep the demo alive.
 

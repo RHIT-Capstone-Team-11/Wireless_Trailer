@@ -1,0 +1,10 @@
+# ESP-IDF settings for the ICM build only, applied on top of sdkconfig.defaults
+# (loaded by board_build.cmake_extra_args in [env:icm], platformio.ini).
+# Decided 2026-12-13: Bluetooth in the ICM build only (docs/demo_plan.md, firmware decision 1).
+# PlatformIO doesn't watch this file: after changing it, delete sdkconfig.icm so it regenerates.
+
+# Bluetooth LE with the NimBLE host (src/icm_ble.c, docs/app_protocol.md)
+CONFIG_BT_ENABLED=y
+CONFIG_BT_NIMBLE_ENABLED=y
+# Keep bonded phones in NVS so they reconnect after a power cycle (app_protocol.md section 4)
+CONFIG_BT_NIMBLE_NVS_PERSIST=y

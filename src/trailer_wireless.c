@@ -84,16 +84,25 @@ static void on_data_sent(const esp_now_send_info_t *tx_info, esp_now_send_status
 }
 
 static void on_data_recv(const esp_now_recv_info_t *recv_info, const uint8_t *data, int data_len) {
-    if ((recv_info == NULL) || (data == NULL) || (data_len != (int)sizeof(trailer_message_t))) {
-        // add err send
+    if (recv_info == NULL) {
         return;
     }
 
-    const trailer_message_t *msg = (const trailer_message_t *)data; 
-    if (!comm_validate_message(msg)) {
+    // Header first (system_plan item 23). A packet from another protocol version is never acted on:
+    // the lamps hold their last state, as for a lost link (item 11).
+    uint8_t rx_version = 0U;
+    const comm_rx_check_t check = comm_check_received(data, data_len, &rx_version);
+    if (check == COMM_RX_VERSION_MISMATCH) {
+        ESP_LOGW(TAG, "Ignored packet with protocol 0x%02X (this OTM: 0x%02X)",
+                 (unsigned int)rx_version, (unsigned int)COMM_PROTOCAL_VERSION);
+        return;
+    }
+    if (check != COMM_RX_OK) {
         ESP_LOGW(TAG, "Received invalid or corrupted packet");
         return;
     }
+
+    const trailer_message_t *msg = (const trailer_message_t *)data;
 
     const uint8_t *src_mac = recv_info->src_addr;
 
@@ -376,6 +385,7 @@ esp_err_t trailer_wireless_send_status(const trailer_status_t *status) {
     (void)memset(&payload, 0, sizeof(payload));
     payload.telemetry.lamp_fault = status->bulb_fault_detected;
     payload.telemetry.battery_mv = status->battery_mv;
+    payload.telemetry.feeds = status->feeds;
     return trailer_wireless_send(COMM_MSG_TELEMTRY, &payload);
 }
 

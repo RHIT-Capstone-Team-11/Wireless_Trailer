@@ -22,8 +22,8 @@ with breadboard dividers stands in for it.
 
 | From (output) | To (input) | Signal |
 |---|---|---|
-| GPIO11 | GPIO5 | Left |
-| GPIO12 | GPIO3 | Right |
+| GPIO11 | GPIO10 | Left |
+| GPIO12 | GPIO9 | Right |
 | GPIO13 | GPIO4 | Park / running |
 
 Each jumper goes **straight to the input pin**, so the input sees 0 V (off) or 3.3 V (on). The
@@ -32,7 +32,7 @@ breadboard dividers can stay in place; keep the PSU off or at 0 V during these t
 ### PSU sweep: one divider per input
 
 ```
-PSU + ──[ 56k ]──┬── input pin (GPIO5, GPIO3 or GPIO4)
+PSU + ──[ 56k ]──┬── input pin (GPIO10, GPIO9 or GPIO4)
                  │
                [ 8.2k ]
                  │
@@ -102,7 +102,7 @@ Pass:
 
 ## If a test fails
 
-- **An input never turns on:** jumper missing or on the wrong pin. The input pins are GPIO5 / GPIO3 /
+- **An input never turns on:** jumper missing or on the wrong pin. The input pins are GPIO10 / GPIO9 /
   GPIO4.
 - **`Init failed` / `is on ADC2`:** an input pin in `board_config.h` isn't an ADC1 pin (GPIO1–10).
 - **Thresholds off by about 30 %:** the breadboard divider doesn't match `board_config.h`.

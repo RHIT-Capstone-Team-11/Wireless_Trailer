@@ -1,11 +1,13 @@
 /*
  * light_outputs.c - OTM lamp outputs.
  *
- * Drives the OTM's three lamp-driver inputs (running, stop/turn, backup) from the light state the
- * ICM broadcasts, using this OTM's signal mask from pairing:
- *   running   = mask RUN    AND state.running
- *   stop/turn = (mask LEFT AND state.left) OR (mask RIGHT AND state.right)
- *   backup    = always off for now (no backup bit in the light state yet)
+ * Drives the OTM's four lamp-driver inputs (running, right stop/turn, left stop/turn, backup) from
+ * the light state the ICM broadcasts, using this OTM's signal mask from pairing:
+ *   running         = mask RUN   AND state.running
+ *   right stop/turn = mask RIGHT AND state.right
+ *   left stop/turn  = mask LEFT  AND state.left
+ *   backup          = always off for now (no backup bit in the light state yet)
+ * Which stop/turn output a lamp uses is a wiring choice (docs/pairing.md, signals table).
  *
  * Plain GPIO outputs, active high. A pin set to -1 in board_config.h is skipped.
  * Also runs the pairing identify flash (all outputs blink together, with a timeout).
@@ -29,10 +31,11 @@
  * Private definitions
  * ------------------------------------------------------------------------- */
 
-#define LIGHT_OUTPUT_COUNT          (3U)
+#define LIGHT_OUTPUT_COUNT          (4U)
 #define OUTPUT_INDEX_RUNNING        (0U)
-#define OUTPUT_INDEX_STOP_TURN      (1U)
-#define OUTPUT_INDEX_BACKUP         (2U)
+#define OUTPUT_INDEX_STOP_TURN_R    (1U)
+#define OUTPUT_INDEX_STOP_TURN_L    (2U)
+#define OUTPUT_INDEX_BACKUP         (3U)
 
 /* The blink timer fires every half period (one toggle per tick). */
 #define IDENTIFY_HALF_PERIOD_MS     (LIGHT_OUTPUT_IDENTIFY_BLINK_PERIOD_MS / 2U)
@@ -43,7 +46,8 @@ static const char *TAG = "LIGHT_OUTPUTS";
 
 static const int8_t s_output_pins[LIGHT_OUTPUT_COUNT] = {
     LIGHT_OUTPUT_PIN_RUNNING,
-    LIGHT_OUTPUT_PIN_STOP_TURN,
+    LIGHT_OUTPUT_PIN_STOP_TURN_R,
+    LIGHT_OUTPUT_PIN_STOP_TURN_L,
     LIGHT_OUTPUT_PIN_BACKUP,
 };
 
@@ -112,9 +116,10 @@ static void compute_outputs(trailer_signal_mask_t mask, trailer_light_state_t st
     const bool follows_left  = ((mask & TRAILER_SIGNAL_LEFT)  != 0U);
     const bool follows_right = ((mask & TRAILER_SIGNAL_RIGHT) != 0U);
 
-    levels[OUTPUT_INDEX_RUNNING]   = (follows_run && running);
-    levels[OUTPUT_INDEX_STOP_TURN] = ((follows_left && left) || (follows_right && right));
-    levels[OUTPUT_INDEX_BACKUP]    = false;   /* no backup bit in the light state yet */
+    levels[OUTPUT_INDEX_RUNNING]     = (follows_run && running);
+    levels[OUTPUT_INDEX_STOP_TURN_R] = (follows_right && right);
+    levels[OUTPUT_INDEX_STOP_TURN_L] = (follows_left && left);
+    levels[OUTPUT_INDEX_BACKUP]      = false;   /* no backup bit in the light state yet */
 }
 
 static esp_err_t write_levels(const bool levels[LIGHT_OUTPUT_COUNT])
