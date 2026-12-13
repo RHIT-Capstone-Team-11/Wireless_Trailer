@@ -11,6 +11,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "icm_ble.h"
+#include "icm_alerts.h"
 #include "text_line.h"
 
 #define CAB_MAX_PEERS    20U
@@ -78,6 +79,7 @@ typedef struct {
     bool is_connected;
     trailer_status_t last_status;
     TickType_t last_seen_tick;
+    bool version_mismatch;   // its last packet had another protocol number (VERSION_MISMATCH, item 23)
 } cab_peer_entry_t;
 
 static cab_peer_entry_t s_peers[CAB_MAX_PEERS];
@@ -176,15 +178,34 @@ static void on_data_recv(const esp_now_recv_info_t *recv_info, const uint8_t *da
     uint8_t rx_version = 0U;
     const comm_rx_check_t check = comm_check_received(data, data_len, &rx_version);
     if (check == COMM_RX_VERSION_MISMATCH) {
-        // VERSION_MISMATCH is raised from the OTM's BOOT_INFO only (demo_plan.md, firmware decision 7).
+        // Any packet from a paired OTM with another protocol number raises VERSION_MISMATCH (demo_plan.md,
+        // firmware decision 7, changed 2026-12-13). Its contents are never used.
         ESP_LOGW(TAG, "Ignored packet with protocol 0x%02X (this ICM: 0x%02X)",
                  (unsigned int)rx_version, (unsigned int)COMM_PROTOCAL_VERSION);
+        peers_lock();
+        for (uint8_t i = 0U; i < s_peer_count; i++) {
+            if (memcmp(s_peers[i].mac, recv_info->src_addr, ESP_NOW_ETH_ALEN) == 0) {
+                s_peers[i].version_mismatch = true;
+                break;
+            }
+        }
+        peers_unlock();
         return;
     }
     if (check != COMM_RX_OK) {
         ESP_LOGW(TAG, "Recieved invalid or corrupted packet");
         return;
     }
+
+    // A good packet: this OTM speaks our protocol (again).
+    peers_lock();
+    for (uint8_t i = 0U; i < s_peer_count; i++) {
+        if (memcmp(s_peers[i].mac, recv_info->src_addr, ESP_NOW_ETH_ALEN) == 0) {
+            s_peers[i].version_mismatch = false;
+            break;
+        }
+    }
+    peers_unlock();
 
     const trailer_message_t *msg = (const trailer_message_t *)data;
     const uint8_t *src_mac = recv_info->src_addr;
@@ -636,18 +657,26 @@ static void reply_list(const cab_ble_msg_t *msg) {
     }
 }
 
-/* ALERTS -> ALERTS <n>, then n x ALERT lines. No alerts are raised yet (demo_plan.md order, step 4). */
+/* ALERTS -> ALERTS <n>, then n x ALERT lines (app_protocol.md 6, 8.1). */
 static void reply_alerts(const cab_ble_msg_t *msg) {
     if (msg->arg_count != 0U) {
         ble_reply_err("ALERTS", "BAD_FORMAT");
         return;
     }
 
+    const uint32_t count = icm_alerts_count();
     text_line_t line;
     text_line_init(&line);
     text_line_add_str(&line, "ALERTS");
-    text_line_add_u32(&line, 0U);
-    (void)ble_send_line(&line);
+    text_line_add_u32(&line, count);
+    if (ble_send_line(&line) != ESP_OK) {
+        return;
+    }
+    for (uint32_t i = 0U; i < count; i++) {
+        if (!icm_alerts_line(i, &line) || (ble_send_line(&line) != ESP_OK)) {
+            break;   /* list changed or phone gone */
+        }
+    }
 }
 
 /* One STATUS <MAC> <ONLINE|OFFLINE> <RSSI> <FEEDS> <FAULTS> <CAP_MV> <FW> <AGE_S> line
@@ -1048,6 +1077,7 @@ static void remove_lamp_mac(const uint8_t mac[ESP_NOW_ETH_ALEN]) {
         ESP_LOGE(TAG, "Lamp not removed from flash: %s", esp_err_to_name(err));
     }
     (void)cab_wireless_remove_peer(mac);   /* NOT_FOUND if it never became a peer */
+    icm_alerts_clear_mac(mac);             /* a removed lamp has no alerts */
     if (s_flash_active && (memcmp(s_flash_mac, mac, ESP_NOW_ETH_ALEN) == 0)) {
         s_flash_active = false;
     }
@@ -1097,6 +1127,8 @@ typedef struct {
     uint8_t mac[ESP_NOW_ETH_ALEN];
     bool    online;
     uint8_t feeds;
+    bool    power_lost;          /* last status had no feed (POWER_LOST) */
+    TickType_t power_lost_tick;  /* when it started, for the UNPLUGGED 2 s window */
 } reported_lamp_t;
 
 static reported_lamp_t s_reported[APP_CONFIG_MAX_LAMPS];
@@ -1117,16 +1149,24 @@ static reported_lamp_t *reported_for(const uint8_t mac[ESP_NOW_ETH_ALEN]) {
     return free_slot;
 }
 
-/* Feeds the app is told for this lamp: 0 until its first status report arrives. */
-static uint8_t heard_feeds(const uint8_t mac[ESP_NOW_ETH_ALEN]) {
+/* True once a status report has arrived from this lamp (its peer_mac is filled in then). */
+static bool heard_status(const uint8_t mac[ESP_NOW_ETH_ALEN]) {
     static const uint8_t s_no_mac[ESP_NOW_ETH_ALEN] = { 0U, 0U, 0U, 0U, 0U, 0U };
     trailer_status_t status;
-    if (cab_wireless_get_peer_status(mac, &status) &&
-        (memcmp(status.peer_mac, s_no_mac, ESP_NOW_ETH_ALEN) != 0)) {
+    return cab_wireless_get_peer_status(mac, &status) &&
+           (memcmp(status.peer_mac, s_no_mac, ESP_NOW_ETH_ALEN) != 0);
+}
+
+/* Feeds the app is told for this lamp: 0 until its first status report arrives. */
+static uint8_t heard_feeds(const uint8_t mac[ESP_NOW_ETH_ALEN]) {
+    trailer_status_t status;
+    if (heard_status(mac) && cab_wireless_get_peer_status(mac, &status)) {
         return status.feeds;
     }
     return 0U;
 }
+
+static void evaluate_alerts(void);   /* below: alerts from the lamp check */
 
 static void check_lamps(void) {
     for (uint32_t i = 0U; i < APP_CONFIG_MAX_LAMPS; i++) {
@@ -1154,11 +1194,17 @@ static void check_lamps(void) {
         const uint8_t feeds = heard_feeds(lamp.mac);
         const bool changed = !rep->used || (rep->online != online) || (rep->feeds != feeds);
 
+        const bool power_lost = heard_status(lamp.mac) && (feeds == 0U);
+        if (power_lost && (!rep->used || !rep->power_lost)) {
+            rep->power_lost_tick = xTaskGetTickCount();
+        }
+
         rep->used = true;
         rep->seen = true;
         (void)memcpy(rep->mac, lamp.mac, ESP_NOW_ETH_ALEN);
         rep->online = online;
         rep->feeds = feeds;
+        rep->power_lost = power_lost;
 
         if (changed || stream_now) {
             const esp_err_t err = send_status_line(&lamp);
@@ -1169,10 +1215,192 @@ static void check_lamps(void) {
     }
 
     for (uint32_t i = 0U; i < APP_CONFIG_MAX_LAMPS; i++) {
-        if (!s_reported[i].seen) {
+        if (s_reported[i].used && !s_reported[i].seen) {
             s_reported[i].used = false;   /* removed lamp: forget what was reported */
+            icm_alerts_clear_mac(s_reported[i].mac);
         }
     }
+
+    evaluate_alerts();
+    icm_alerts_tick();
+    if (icm_alerts_take_button_press() && (icm_alerts_silence_all() == 0U)) {
+        ESP_LOGI(TAG, "Button: no alert sounding (phone bonding window not built yet)");
+    }
+}
+
+/* ---------------------------------------------------------------------------
+ * Alerts (app_protocol.md 8.2; system_plan items 11-15, 23; demo_plan.md decisions 5, 7).
+ * Decides from the lamp check which alerts are active; icm_alerts keeps the list and the sound.
+ * ------------------------------------------------------------------------- */
+
+#define UNPLUGGED_WINDOW_TICKS  pdMS_TO_TICKS(2000)   /* every lamp's POWER_LOST within 2 s (item 12) */
+#define SILENT_WARNING_S        (3U)                  /* LAMP_SILENT: INFO at 1 s, WARNING at 3 s (item 15) */
+#define MISSING_CHECK_US        (10000000LL)          /* LAMPS_MISSING checked 10 s after power-up */
+
+static bool s_missing_checked = false;
+static char s_missing_detail[ICM_ALERTS_DETAIL_MAX_LEN + 1U] = "";
+
+static void send_alert_line(const text_line_t *line) {
+    (void)ble_send_line(line);   /* no phone connected: the app reads ALERTS when it connects */
+}
+
+/* "found/expected", e.g. "6/8" */
+static void missing_detail(uint32_t found, uint32_t expected, char out[ICM_ALERTS_DETAIL_MAX_LEN + 1U]) {
+    text_line_t line;
+    text_line_init(&line);
+    text_line_add_u32(&line, found);
+    text_line_add_str(&line, "/");
+    text_line_add_u32(&line, expected);
+    (void)strncpy(out, &line.text[1], ICM_ALERTS_DETAIL_MAX_LEN);   /* skip the leading space */
+    out[ICM_ALERTS_DETAIL_MAX_LEN] = '\0';
+}
+
+static void evaluate_alerts(void) {
+    uint32_t lamps = 0U;
+    uint32_t online = 0U;
+    uint32_t power_lost = 0U;
+    uint32_t heard = 0U;          /* online, or explained by a power-lost report */
+    TickType_t pl_oldest = 0U;    /* how long ago the first / latest lamp reported POWER_LOST */
+    TickType_t pl_newest = 0U;
+    const TickType_t now = xTaskGetTickCount();
+
+    for (uint32_t i = 0U; i < APP_CONFIG_MAX_LAMPS; i++) {
+        const reported_lamp_t *r = &s_reported[i];
+        if (!r->used) {
+            continue;
+        }
+        lamps++;
+        if (r->online) {
+            online++;
+        }
+        if (r->power_lost) {
+            const TickType_t ago = now - r->power_lost_tick;   /* unsigned: correct across tick wrap */
+            if ((power_lost == 0U) || (ago > pl_oldest)) {
+                pl_oldest = ago;
+            }
+            if ((power_lost == 0U) || (ago < pl_newest)) {
+                pl_newest = ago;
+            }
+            power_lost++;
+        }
+        if (r->online || r->power_lost) {
+            heard++;
+        }
+    }
+
+    /* UNPLUGGED vs LAMP_POWER_LOST (item 12, decision 5): raise per lamp at once; one trailer-wide alert
+     * once every lamp still heard has reported POWER_LOST within 2 s. Stays until no lamp is without power. */
+    bool unplugged = false;
+    if (power_lost > 0U) {
+        unplugged = icm_alerts_is_active("UNPLUGGED", NULL, NULL) ||
+                    ((power_lost == heard) && ((pl_oldest - pl_newest) <= UNPLUGGED_WINDOW_TICKS));
+    }
+    if (unplugged) {
+        icm_alerts_set("UNPLUGGED", NULL, NULL, ICM_ALERT_URGENT);
+        icm_alerts_clear_type("LAMP_POWER_LOST");
+    } else {
+        icm_alerts_clear("UNPLUGGED", NULL, NULL);
+    }
+
+    /* LINK_LOST (item 11): no lamp answering, and not explained by power loss. */
+    const bool link_lost = (lamps > 0U) && (online == 0U) && (power_lost == 0U);
+    if (link_lost) {
+        icm_alerts_set("LINK_LOST", NULL, NULL, ICM_ALERT_URGENT);
+    } else {
+        icm_alerts_clear("LINK_LOST", NULL, NULL);
+    }
+
+    for (uint32_t i = 0U; i < APP_CONFIG_MAX_LAMPS; i++) {
+        const reported_lamp_t *r = &s_reported[i];
+        if (!r->used) {
+            continue;
+        }
+
+        /* LAMP_POWER_LOST (item 12) */
+        if (r->power_lost && !unplugged) {
+            icm_alerts_set("LAMP_POWER_LOST", r->mac, NULL, ICM_ALERT_URGENT);
+        } else {
+            icm_alerts_clear("LAMP_POWER_LOST", r->mac, NULL);
+        }
+
+        /* LAMP_SILENT (item 15): not for a lamp explained by power loss or a whole-link loss. */
+        if (!r->online && !r->power_lost && !unplugged && !link_lost) {
+            const uint32_t age_s = cab_wireless_peer_age_s(r->mac);
+            const icm_alert_level_t level = ((age_s != UINT32_MAX) && (age_s < SILENT_WARNING_S))
+                                                ? ICM_ALERT_INFO : ICM_ALERT_WARNING;
+            icm_alerts_set("LAMP_SILENT", r->mac, NULL, level);
+        } else {
+            icm_alerts_clear("LAMP_SILENT", r->mac, NULL);
+        }
+
+        /* FEED_LOST (item 13): one feed missing on a lamp that's reporting. Detail = the missing feed. */
+        const bool reporting = r->online && heard_status(r->mac);
+        if (reporting && (r->feeds == (uint8_t)COMM_FEED_A)) {
+            icm_alerts_set("FEED_LOST", r->mac, "B", ICM_ALERT_WARNING);
+        } else {
+            icm_alerts_clear("FEED_LOST", r->mac, "B");
+        }
+        if (reporting && (r->feeds == (uint8_t)COMM_FEED_B)) {
+            icm_alerts_set("FEED_LOST", r->mac, "A", ICM_ALERT_WARNING);
+        } else {
+            icm_alerts_clear("FEED_LOST", r->mac, "A");
+        }
+
+        /* VERSION_MISMATCH (item 23, decision 7) */
+        if (cab_wireless_peer_version_mismatch(r->mac)) {
+            icm_alerts_set("VERSION_MISMATCH", r->mac, NULL, ICM_ALERT_CRITICAL);
+        } else {
+            icm_alerts_clear("VERSION_MISMATCH", r->mac, NULL);
+        }
+    }
+
+    /* LAMPS_MISSING (item 15): checked 10 s after power-up; clears once every lamp has checked in. */
+    const bool missing_active = (s_missing_detail[0] != '\0');
+    if (!s_missing_checked && (esp_timer_get_time() >= MISSING_CHECK_US)) {
+        s_missing_checked = true;
+        if (heard < lamps) {
+            missing_detail(heard, lamps, s_missing_detail);
+            icm_alerts_set("LAMPS_MISSING", NULL, s_missing_detail, ICM_ALERT_WARNING);
+        }
+    } else if (missing_active) {
+        if (heard >= lamps) {
+            icm_alerts_clear("LAMPS_MISSING", NULL, s_missing_detail);
+            s_missing_detail[0] = '\0';
+        } else {
+            char detail[ICM_ALERTS_DETAIL_MAX_LEN + 1U];
+            missing_detail(heard, lamps, detail);
+            if (strcmp(detail, s_missing_detail) != 0) {   /* the count changed: new identity */
+                icm_alerts_clear("LAMPS_MISSING", NULL, s_missing_detail);
+                (void)strcpy(s_missing_detail, detail);
+                icm_alerts_set("LAMPS_MISSING", NULL, s_missing_detail, ICM_ALERT_WARNING);
+            }
+        }
+    } else {
+        /* not checked yet, or nothing missing */
+    }
+}
+
+/* SILENCE <TYPE> <MAC|-> <DETAIL|-> (app_protocol.md 6, Alerts) */
+static void silence_alert(const cab_ble_msg_t *msg) {
+    if (msg->arg_count != 3U) {
+        ble_reply_err("SILENCE", "BAD_FORMAT");
+        return;
+    }
+    uint8_t mac[ESP_NOW_ETH_ALEN];
+    const uint8_t *mac_ptr = NULL;
+    if (strcmp(msg->args[1], "-") != 0) {
+        if (!parse_mac_str(msg->args[1], mac)) {
+            ble_reply_err("SILENCE", "BAD_FORMAT");
+            return;
+        }
+        mac_ptr = mac;
+    }
+    if (!icm_alerts_is_active(msg->args[0], mac_ptr, msg->args[2])) {
+        ble_reply_err("SILENCE", "NOT_FOUND");
+        return;
+    }
+    reply_text("OK SILENCE");
+    (void)icm_alerts_silence(msg->args[0], mac_ptr, msg->args[2]);   /* then the SILENCED event */
 }
 #endif /* ROLE_ICM */
 
@@ -1301,6 +1529,9 @@ static void on_ble_cmd_recv(const char *cmd, uint16_t len) {
 
         case CAB_BLE_CMD_SILENCE: {
             // silence an alert
+#if defined(ROLE_ICM)
+            silence_alert(&msg);
+#endif
             break;
         }
 
@@ -1527,6 +1758,15 @@ esp_err_t cab_wireless_init(void) {
             return ESP_ERR_NO_MEM;
         }
     }
+
+#if defined(ROLE_ICM)
+    {
+        const esp_err_t alerts_err = icm_alerts_init(send_alert_line);
+        if (alerts_err != ESP_OK) {
+            return alerts_err;
+        }
+    }
+#endif
 
 #if defined(ROLE_ICM) && !defined(UNIT_TEST)
     // Test builds run the lamp check on demand (cab_wireless_test_tick), so replies don't mix.
@@ -1917,3 +2157,19 @@ void cab_wireless_test_tick(void) {
     check_lamps();
 }
 #endif
+
+bool cab_wireless_peer_version_mismatch(const uint8_t *peer_mac) {
+    if (peer_mac == NULL) {
+        return false;
+    }
+    bool mismatch = false;
+    peers_lock();
+    for (uint8_t i = 0U; i < s_peer_count; i++) {
+        if (memcmp(s_peers[i].mac, peer_mac, ESP_NOW_ETH_ALEN) == 0) {
+            mismatch = s_peers[i].version_mismatch;
+            break;
+        }
+    }
+    peers_unlock();
+    return mismatch;
+}

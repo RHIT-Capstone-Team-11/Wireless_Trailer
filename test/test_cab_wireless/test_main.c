@@ -476,14 +476,48 @@ static void status_line_for(const uint8_t mac[APP_CONFIG_MAC_LEN], const char *r
     (void)strcat(out, rest);
 }
 
+/* ALERT / CLEAR / SILENCED events come from the alert checks that run in every lamp check. They are
+ * tested on their own (test_alerts_follow_the_lamp), so the status tests leave them out. */
+static bool is_alert_event(const char *text)
+{
+    return (strncmp(text, "ALERT ", 6U) == 0) || (strncmp(text, "CLEAR ", 6U) == 0) ||
+           (strncmp(text, "SILENCED ", 9U) == 0);
+}
+
+static uint32_t status_events_in_last_tick(void)
+{
+    uint32_t n = 0U;
+    for (uint32_t i = 0U; i < icm_ble_test_event_count(); i++) {
+        if (!is_alert_event(icm_ble_test_event(i))) {
+            n++;
+        }
+    }
+    return n;
+}
+
 static void tick_expect(uint32_t count, const char *const *lines)
 {
     icm_ble_test_clear_events();
     cab_wireless_test_tick();
-    TEST_ASSERT_EQUAL_UINT32(count, icm_ble_test_event_count());
-    for (uint32_t i = 0U; i < count; i++) {
-        TEST_ASSERT_EQUAL_STRING(lines[i], icm_ble_test_event(i));
+    TEST_ASSERT_EQUAL_UINT32(count, status_events_in_last_tick());
+    uint32_t next = 0U;
+    for (uint32_t i = 0U; i < icm_ble_test_event_count(); i++) {
+        if (!is_alert_event(icm_ble_test_event(i))) {
+            TEST_ASSERT_EQUAL_STRING(lines[next], icm_ble_test_event(i));
+            next++;
+        }
     }
+}
+
+/* True if an event of the last command or tick starts with this text. */
+static bool event_starts_with(const char *prefix)
+{
+    for (uint32_t i = 0U; i < icm_ble_test_event_count(); i++) {
+        if (strncmp(icm_ble_test_event(i), prefix, strlen(prefix)) == 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static void test_status_events_on_change(void)
@@ -528,6 +562,59 @@ static void test_status_events_on_change(void)
     tick_expect(1U, back);
 }
 
+static void test_alerts_follow_the_lamp(void)
+{
+    /* The lamp is online with feed A only (end of test_status_events_on_change): feed B is lost. */
+    char mac_str[18];
+    mac_text(s_mac_left, mac_str);
+    char feed_b[96];
+    (void)strcpy(feed_b, "ALERT WARNING FEED_LOST ");
+    (void)strcat(feed_b, mac_str);
+    (void)strcat(feed_b, " B ");
+
+    icm_ble_test_clear_events();
+    cab_wireless_test_command("ALERTS");
+    TEST_ASSERT_TRUE(event_starts_with(feed_b));
+
+    /* Feed B back: the alert clears and the app is told. */
+    trailer_payload_t payload;
+    (void)memset(&payload, 0, sizeof(payload));
+    payload.telemetry.feeds = (uint8_t)(COMM_FEED_A | COMM_FEED_B);
+    payload.telemetry.battery_mv = 4870U;
+    cab_wireless_test_receive(s_mac_left, COMM_MSG_TELEMTRY, &payload, -55);
+    icm_ble_test_clear_events();
+    cab_wireless_test_tick();
+    char clear_b[64];
+    (void)strcpy(clear_b, "CLEAR FEED_LOST ");
+    (void)strcat(clear_b, mac_str);
+    (void)strcat(clear_b, " B");
+    TEST_ASSERT_TRUE(event_starts_with(clear_b));
+
+    /* Nothing heard for over 1 s: every lamp is silent, so LINK_LOST. */
+    vTaskDelay(pdMS_TO_TICKS(1100));
+    icm_ble_test_clear_events();
+    cab_wireless_test_tick();
+    TEST_ASSERT_TRUE(event_starts_with("ALERT URGENT LINK_LOST - - "));
+
+    /* The app silences it: OK first, then the SILENCED event. */
+    const char *silence[] = { "OK SILENCE", "SILENCED LINK_LOST - -" };
+    expect_replies("SILENCE LINK_LOST - -", 2U, silence);
+    expect_reply("SILENCE LINK_LOST - -", "OK SILENCE");            /* still active: allowed again */
+    expect_reply("SILENCE NO_SUCH_ALERT - -", "ERR SILENCE NOT_FOUND");
+    expect_reply("SILENCE LINK_LOST -", "ERR SILENCE BAD_FORMAT");
+
+    /* Heard again: LINK_LOST clears. */
+    cab_wireless_test_receive(s_mac_left, COMM_MSG_TELEMTRY, &payload, -55);
+    icm_ble_test_clear_events();
+    cab_wireless_test_tick();
+    TEST_ASSERT_TRUE(event_starts_with("CLEAR LINK_LOST - -"));
+
+    /* Leave the lamp as test_status_events_on_change left it: online with feed A only. */
+    payload.telemetry.feeds = (uint8_t)COMM_FEED_A;
+    cab_wireless_test_receive(s_mac_left, COMM_MSG_TELEMTRY, &payload, -55);
+    cab_wireless_test_tick();
+}
+
 static void test_status_stream(void)
 {
     expect_reply("STATUS ON", "OK STATUS");
@@ -535,7 +622,7 @@ static void test_status_stream(void)
     for (uint32_t i = 0U; i < 10U; i++) {                     /* 10 checks = 1 s */
         icm_ble_test_clear_events();
         cab_wireless_test_tick();
-        lines += icm_ble_test_event_count();
+        lines += status_events_in_last_tick();
     }
     TEST_ASSERT_EQUAL_UINT32(1U, lines);                       /* one line per lamp per second */
 
@@ -544,7 +631,7 @@ static void test_status_stream(void)
     for (uint32_t i = 0U; i < 10U; i++) {
         icm_ble_test_clear_events();
         cab_wireless_test_tick();
-        lines += icm_ble_test_event_count();
+        lines += status_events_in_last_tick();
     }
     TEST_ASSERT_EQUAL_UINT32(0U, lines);
 
@@ -762,6 +849,7 @@ void app_main(void)
     RUN_TEST(test_remove_all);
 
     RUN_TEST(test_status_events_on_change);
+    RUN_TEST(test_alerts_follow_the_lamp);
     RUN_TEST(test_status_stream);
     RUN_TEST(test_one_lost_packet_stays_online);
 

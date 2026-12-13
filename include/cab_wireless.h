@@ -116,6 +116,12 @@ bool cab_wireless_get_peer_status(const uint8_t *peer_mac, trailer_status_t *out
  */
 uint32_t cab_wireless_peer_age_s(const uint8_t *peer_mac);
 
+/**
+ * @brief True if this peer's last packet carried another protocol number (VERSION_MISMATCH,
+ *        system_plan item 23). Cleared by its next good packet.
+ */
+bool cab_wireless_peer_version_mismatch(const uint8_t *peer_mac);
+
 #ifdef UNIT_TEST
 /**
  * @brief Test-only hook (built only with -DUNIT_TEST): handle one app command at once, on the calling

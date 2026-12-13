@@ -342,6 +342,11 @@ Agreed 2026-12-13.
      heard (`CAB_PEER_TIMEOUT_TICKS` 3 s → 1 s; one failed send no longer counts); a check every
      100 ms sends `STATUS <MAC> …` to the app when a lamp's online state or feeds change; `STATUS ON` /
      `OFF` stream one line per lamp every 1 s. Tests: `docs/tests/status.md`.
+   - **4b, alerts: built 2026-12-13** (compiles; not yet tested on hardware). `icm_alerts.c` keeps the
+     alert list (identity = type + MAC + detail), the buzzer patterns, the LED and SW3; `cab_wireless.c`
+     decides from the lamp check which alerts are active (`UNPLUGGED`, `LINK_LOST`, `LAMP_POWER_LOST`,
+     `LAMP_SILENT`, `FEED_LOST`, `VERSION_MISMATCH`, `LAMPS_MISSING`) and answers `ALERTS` and `SILENCE`.
+     Tests: `docs/tests/alerts.md`.
 5. Rehearse with the phone connected. BLE and ESP-NOW share one radio, so watch for lamp lag.
 
 The rest can be split at the team meeting: each item depends only on the foundation and the item
