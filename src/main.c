@@ -13,7 +13,6 @@
 #elif defined(ROLE_OTM)
 #include "trailer_wireless.h"
 #include "light_outputs.h"
-#include "otm_pairing.h"
 #include "otm_status.h"
 #endif
 
@@ -104,8 +103,8 @@ void app_main(void)
         // Signals this OTM's lamp follows, saved at pairing. NONE (not paired yet) = all outputs off.
         restart_if_failed("Light outputs mask", light_outputs_set_mask(app_config_get_signal_mask()));
         restart_if_failed("Light callback", trailer_wireless_register_status_callback(on_light_state));
-        // Saved ICM or pairing mode, PAIR_RESP / UNPAIR handling, the SW3 button (otm_pairing.c).
-        restart_if_failed("Pairing", otm_pairing_init());
+        // Saved ICM or pairing mode, PAIR_RESP / UNPAIR handling, the SW3 button (trailer_wireless.c).
+        restart_if_failed("Pairing", trailer_wireless_pairing_init());
         // Feeds and supercap: status to the ICM every 1 s and on change, POWER_LOST (otm_status.c).
         restart_if_failed("Status reports", otm_status_init());
     #else

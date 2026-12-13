@@ -327,7 +327,7 @@ Agreed 2026-12-13.
      `FOUND` once per lamp, `FLASH` / `FLASH STOP` (one lamp at a time), `LABEL` (pairing only: sends
      `PAIR_RESP` with the signals until the OTM answers `PAIR_ACK`, then saves), `DONE`, `REMOVE` /
      `REMOVE ALL` (sends `UNPAIR`), `PAIR ENDED TIMEOUT` after 10 min; stores each OTM's `BOOT_INFO`
-     firmware version. OTM (`otm_pairing.c`): saves the pairing from `PAIR_RESP`, stops the blink,
+     firmware version. OTM (`trailer_wireless.c`): saves the pairing from `PAIR_RESP`, stops the blink,
      sends `BOOT_INFO`; `UNPAIR` or a SW3 press forgets the ICM and goes back to pairing.
    - **Fixed:** if an OTM's `PAIR_ACK` is lost, it now answers the ICM's repeated `PAIR_RESP` instead of
      ignoring it (`trailer_wireless.c`); the ICM's found-lamp list can't overflow past 20.

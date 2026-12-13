@@ -1,6 +1,6 @@
 /*
- * On-board tests for otm_pairing (OTM): boot into pairing mode, PAIR_RESP saves the pairing, UNPAIR and
- * otm_pairing_forget() clear it. No wiring needed (the SW3 button is checked by hand:
+ * On-board tests for the OTM side of pairing in trailer_wireless.c: boot into pairing mode, PAIR_RESP saves the pairing, UNPAIR and
+ * trailer_wireless_forget_pairing() clear it. No wiring needed (the SW3 button is checked by hand:
  * docs/tests/pairing.md).
  *
  *   pio test -e otm_test -f test_otm_pairing
@@ -24,7 +24,6 @@
 
 #include "app_config.h"
 #include "light_outputs.h"
-#include "otm_pairing.h"
 #include "trailer_wireless.h"
 
 #if !defined(ROLE_OTM)
@@ -70,12 +69,12 @@ static void test_boot_unpaired_starts_pairing(void)
     TEST_ASSERT_EQUAL(ESP_OK, app_config_test_erase_all());
     TEST_ASSERT_EQUAL(ESP_OK, trailer_wireless_init());
     TEST_ASSERT_EQUAL(ESP_OK, light_outputs_init());
-    TEST_ASSERT_EQUAL(ESP_OK, otm_pairing_init());
+    TEST_ASSERT_EQUAL(ESP_OK, trailer_wireless_pairing_init());
 
     TEST_ASSERT_TRUE(trailer_wireless_is_pairing());
     TEST_ASSERT_FALSE(trailer_wireless_is_paired());
     TEST_ASSERT_EQUAL_HEX8(TRAILER_SIGNAL_NONE, app_config_get_signal_mask());
-    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, otm_pairing_send_boot_info());   /* no ICM yet */
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, trailer_wireless_send_boot_info());   /* no ICM yet */
 }
 
 static void test_flash_then_pair_resp_saves(void)
@@ -114,7 +113,7 @@ static void test_repeated_pair_resp_keeps_pairing(void)
 static void test_boot_info_sendable_when_paired(void)
 {
     /* Queued to the radio; no ICM answers, which doesn't matter here. */
-    TEST_ASSERT_EQUAL(ESP_OK, otm_pairing_send_boot_info());
+    TEST_ASSERT_EQUAL(ESP_OK, trailer_wireless_send_boot_info());
 }
 
 static void test_unpair_from_icm_forgets(void)
@@ -130,25 +129,25 @@ static void test_unpair_from_icm_forgets(void)
 static void test_save_rejects_bad_signals(void)
 {
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG,
-                      otm_pairing_save(s_icm, TRAILER_SIGNAL_LEFT | TRAILER_SIGNAL_RIGHT));
-    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, otm_pairing_save(s_icm, TRAILER_SIGNAL_NONE));
-    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, otm_pairing_save(NULL, TRAILER_SIGNAL_LEFT));
+                      trailer_wireless_save_pairing(s_icm, TRAILER_SIGNAL_LEFT | TRAILER_SIGNAL_RIGHT));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, trailer_wireless_save_pairing(s_icm, TRAILER_SIGNAL_NONE));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, trailer_wireless_save_pairing(NULL, TRAILER_SIGNAL_LEFT));
     TEST_ASSERT_FALSE(saved_icm_is(s_icm));
 }
 
 static void test_save_and_forget_directly(void)
 {
-    /* What the button does: otm_pairing_forget(). */
+    /* What the button does: trailer_wireless_forget_pairing(). */
     icm_sends(s_icm, COMM_MSG_PAIR_RESP, TRAILER_SIGNAL_LEFT);
     wait_deferred();
     TEST_ASSERT_TRUE(saved_icm_is(s_icm));
     TEST_ASSERT_EQUAL_HEX8(TRAILER_SIGNAL_LEFT, app_config_get_signal_mask());
 
-    TEST_ASSERT_EQUAL(ESP_OK, otm_pairing_forget());
+    TEST_ASSERT_EQUAL(ESP_OK, trailer_wireless_forget_pairing());
     TEST_ASSERT_FALSE(saved_icm_is(s_icm));
     TEST_ASSERT_TRUE(trailer_wireless_is_pairing());
 
-    TEST_ASSERT_EQUAL(ESP_OK, otm_pairing_forget());     /* again, while unpaired: harmless */
+    TEST_ASSERT_EQUAL(ESP_OK, trailer_wireless_forget_pairing());     /* again, while unpaired: harmless */
 }
 
 static void test_pairing_survives_reload(void)
@@ -158,7 +157,7 @@ static void test_pairing_survives_reload(void)
     TEST_ASSERT_EQUAL(ESP_OK, app_config_test_reload());  /* as after a reboot */
     TEST_ASSERT_TRUE(saved_icm_is(s_icm));
     TEST_ASSERT_EQUAL_HEX8(TRAILER_SIGNAL_RUN, app_config_get_signal_mask());
-    TEST_ASSERT_EQUAL(ESP_OK, otm_pairing_forget());
+    TEST_ASSERT_EQUAL(ESP_OK, trailer_wireless_forget_pairing());
 }
 
 /* ---------------------------------------------------------------------------

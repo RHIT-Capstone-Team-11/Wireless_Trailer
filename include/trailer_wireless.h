@@ -2,6 +2,7 @@
 #include <stdbool.h>
 #include "esp_err.h"
 #include "comm_protocol.h"
+#include "app_config.h"
 
 #define ESP_NOW_ETH_ADDLEN              6
 #define TRAILER_WIRELESS_WIFI_CHANNEL   1
@@ -121,6 +122,33 @@ bool trailer_wireless_cab_connected(void);
  * @return true if a valid state has been received, false otherwise.
  */
 bool trailer_wireless_get_latest_state(trailer_light_state_t *out_state);
+
+#if defined(ROLE_OTM)
+/**
+ * @brief Set up the SW3 button and the pairing callbacks, then follow the saved ICM or start pairing.
+ *        Call after trailer_wireless_init() and light_outputs_init().
+ */
+esp_err_t trailer_wireless_pairing_init(void);
+
+/**
+ * @brief Save a pairing (what a PAIR_RESP does): ICM MAC and signals to flash, signals to the lamp,
+ *        identify blink off, BOOT_INFO to the ICM.
+ * @return ESP_OK, ESP_ERR_INVALID_ARG for NULL or a signal set a lamp can't follow, or an NVS error.
+ */
+esp_err_t trailer_wireless_save_pairing(const uint8_t icm_mac[APP_CONFIG_MAC_LEN], trailer_signal_mask_t signals);
+
+/**
+ * @brief Forget the ICM (what UNPAIR or SW3 does): clear the saved pairing, all lamp outputs off,
+ *        back to pairing mode.
+ */
+esp_err_t trailer_wireless_forget_pairing(void);
+
+/**
+ * @brief Send BOOT_INFO (this OTM's firmware version) to the paired ICM.
+ * @return ESP_OK, or ESP_ERR_INVALID_STATE when not paired.
+ */
+esp_err_t trailer_wireless_send_boot_info(void);
+#endif /* ROLE_OTM */
 
 #ifdef UNIT_TEST
 /**

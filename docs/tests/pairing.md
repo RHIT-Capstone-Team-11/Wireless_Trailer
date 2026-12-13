@@ -4,7 +4,7 @@ Covers demo step 3 (`docs/demo_plan.md`, Order): `PAIR START`, `FOUND`, `FLASH`,
 `PAIR CANCEL`, `REMOVE`, `REMOVE ALL` on the ICM; `PAIR_RESP` / `PAIR_ACK`, `BOOT_INFO`, `UNPAIR` and
 the SW3 button on the OTM. Run on two dev modules now, and again on an ICM and OTM PCB.
 
-Code: `src/cab_wireless.c` (ICM), `src/otm_pairing.c` and `src/trailer_wireless.c` (OTM)
+Code: `src/cab_wireless.c` (ICM), `src/trailer_wireless.c` (OTM)
 Tests: `test/test_cab_wireless` (ICM), `test/test_otm_pairing` (OTM)
 
 ## Equipment
