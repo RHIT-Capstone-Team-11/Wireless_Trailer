@@ -9,7 +9,7 @@
 #include "esp_timer.h"
 #if defined(ROLE_OTM)
 #include "driver/gpio.h"
-#include "freertos/timers.h"
+#include "freertos/task.h"
 #include "board_config.h"
 #include "firmware_version.h"
 #endif
@@ -500,25 +500,41 @@ static uint32_t           s_button_low_count = 0U;
 static bool               s_button_pressed = false;
 
 /* ---------------------------------------------------------------------------
- * Work done on the FreeRTOS timer task (flash writes, ESP-NOW peer changes)
+ * Work done on the pairing task (flash writes, ESP-NOW peer changes). The radio callbacks run on the
+ * Wi-Fi task and must not block, and the FreeRTOS timer task's stack is too small for flash writes
+ * with logging (it overflowed), so this work has its own task.
  * ------------------------------------------------------------------------- */
 
-static void deferred_save(void *arg, uint32_t signals)
-{
-    (void)arg;
-    const esp_err_t err = trailer_wireless_save_pairing(s_pending_icm, (trailer_signal_mask_t)signals);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Pairing not saved: %s", esp_err_to_name(err));
-    }
-}
+#define PAIR_WORK_SAVE      (1UL << 0)
+#define PAIR_WORK_FORGET    (1UL << 1)
+#define PAIR_TASK_STACK     (4096U)
+#define PAIR_TASK_PRIORITY  (5U)
 
-static void deferred_forget(void *arg, uint32_t unused)
+static TaskHandle_t       s_pair_task = NULL;
+static StaticTask_t       s_pair_task_tcb;
+static StackType_t        s_pair_task_stack[PAIR_TASK_STACK];
+static volatile uint32_t  s_pending_signals = 0U;   /* from the last PAIR_RESP */
+
+static void pair_task(void *arg)
 {
     (void)arg;
-    (void)unused;
-    const esp_err_t err = trailer_wireless_forget_pairing();
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Forget failed: %s", esp_err_to_name(err));
+    for (;;) {   /* a task never returns */
+        uint32_t work = 0U;
+        (void)xTaskNotifyWait(0U, UINT32_MAX, &work, portMAX_DELAY);
+
+        if ((work & PAIR_WORK_SAVE) != 0U) {
+            const esp_err_t err = trailer_wireless_save_pairing(s_pending_icm,
+                                                               (trailer_signal_mask_t)s_pending_signals);
+            if (err != ESP_OK) {
+                ESP_LOGE(TAG, "Pairing not saved: %s", esp_err_to_name(err));
+            }
+        }
+        if ((work & PAIR_WORK_FORGET) != 0U) {
+            const esp_err_t err = trailer_wireless_forget_pairing();
+            if (err != ESP_OK) {
+                ESP_LOGE(TAG, "Forget failed: %s", esp_err_to_name(err));
+            }
+        }
     }
 }
 
@@ -528,19 +544,17 @@ static void deferred_forget(void *arg, uint32_t unused)
 
 static void on_paired(const uint8_t *cab_mac)
 {
-    if (cab_mac != NULL) {
+    if ((cab_mac != NULL) && (s_pair_task != NULL)) {
         (void)memcpy(s_pending_icm, cab_mac, APP_CONFIG_MAC_LEN);
-        const uint32_t signals = (uint32_t)trailer_wireless_get_pair_signals();
-        if (xTimerPendFunctionCall(deferred_save, NULL, signals, 0U) != pdPASS) {
-            ESP_LOGE(TAG, "Pairing save not queued");
-        }
+        s_pending_signals = (uint32_t)trailer_wireless_get_pair_signals();
+        (void)xTaskNotify(s_pair_task, PAIR_WORK_SAVE, eSetBits);
     }
 }
 
 static void on_unpair(void)
 {
-    if (xTimerPendFunctionCall(deferred_forget, NULL, 0U, 0U) != pdPASS) {
-        ESP_LOGE(TAG, "Forget not queued");
+    if (s_pair_task != NULL) {
+        (void)xTaskNotify(s_pair_task, PAIR_WORK_FORGET, eSetBits);
     }
 }
 
@@ -637,6 +651,14 @@ esp_err_t trailer_wireless_pairing_init(void)
         .intr_type    = GPIO_INTR_DISABLE,
     };
     esp_err_t err = gpio_config(&cfg);
+
+    if ((err == ESP_OK) && (s_pair_task == NULL)) {
+        s_pair_task = xTaskCreateStatic(pair_task, "otm_pairing", PAIR_TASK_STACK, NULL, PAIR_TASK_PRIORITY,
+                                        s_pair_task_stack, &s_pair_task_tcb);
+        if (s_pair_task == NULL) {
+            err = ESP_ERR_NO_MEM;
+        }
+    }
 
     if (err == ESP_OK) {
         err = trailer_wireless_register_pair_callback(on_paired);

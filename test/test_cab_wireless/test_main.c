@@ -599,7 +599,7 @@ static void test_alerts_follow_the_lamp(void)
     /* The app silences it: OK first, then the SILENCED event. */
     const char *silence[] = { "OK SILENCE", "SILENCED LINK_LOST - -" };
     expect_replies("SILENCE LINK_LOST - -", 2U, silence);
-    expect_reply("SILENCE LINK_LOST - -", "OK SILENCE");            /* still active: allowed again */
+    expect_replies("SILENCE LINK_LOST - -", 2U, silence);          /* still active: allowed again */
     expect_reply("SILENCE NO_SUCH_ALERT - -", "ERR SILENCE NOT_FOUND");
     expect_reply("SILENCE LINK_LOST -", "ERR SILENCE BAD_FORMAT");
 

@@ -1944,6 +1944,8 @@ esp_err_t cab_wireless_add_peer(const uint8_t *peer_mac) {
                 ESP_LOGE(TAG, "esp_now_add_peer failed: %s", esp_err_to_name(ret));
             } else {
                 ret = ESP_OK;
+                /* The slot may still hold a removed peer's status, firmware version and flags. */
+                (void)memset(&s_peers[s_peer_count], 0, sizeof(s_peers[s_peer_count]));
                 (void)memcpy(s_peers[s_peer_count].mac, peer_mac, ESP_NOW_ETH_ALEN);
                 s_peers[s_peer_count].is_paired = true;
                 s_peers[s_peer_count].is_connected = true;
