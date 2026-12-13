@@ -36,6 +36,7 @@ app ↔ ICM Bluetooth format (commands, events, alerts, log and firmware transfe
 | 24 | [Diagnostics in the app](#24-diagnostics-in-the-app) | DECIDED |
 | 25 | [Security](#25-security) | DECIDED |
 | 26 | [Radio channel](#26-radio-channel) | DECIDED |
+| 27 | [Confirming which ICM the phone connected to](#27-confirming-which-icm-the-phone-connected-to) | DECIDED |
 
 ---
 
@@ -145,6 +146,24 @@ app ↔ ICM Bluetooth format (commands, events, alerts, log and firmware transfe
 - **Plan:** an OTM accepts the first ICM that completes its pairing, then stops broadcasting. The flash
   step lets the user confirm the lamp. The other ICM sees it disappear (`LOST <MAC>`).
 
+### 27. Confirming which ICM the phone connected to
+**Status:** DECIDED (2026-12-12; details below are for later)
+
+- **What:** with several trucks parked near each other, the app lists several ICMs. As with OTMs, the
+  user can't tell which one is in their own truck.
+- **Plan:** after the app connects to an ICM, the ICM beeps. This is its version of the OTM's
+  identify flash. The app asks the user to confirm that their ICM beeped.
+- **Decisions for later:**
+  - When it happens: every connect, or only the first connect to an ICM the phone hasn't used before.
+  - What happens if the user says it didn't beep. For example, the app disconnects and goes back to
+    the list.
+  - The beep pattern, so it's different from the alert sounds of item 17. It uses the speaker that
+    replaces the piezo.
+  - The app ↔ ICM command for it, to add to [app_protocol.md](app_protocol.md), and the step to add
+    to [pairing.md](pairing.md).
+  - How it fits with the SW3 bonding window of item 3: pressing SW3 on your own ICM already narrows
+    it down for the first bond.
+
 ---
 
 ## Normal driving
@@ -201,8 +220,9 @@ app ↔ ICM Bluetooth format (commands, events, alerts, log and firmware transfe
 - **Alert (DECIDED):** warning level:
   - a warning beep and a phone notification;
   - an error LED on the ICM flashes on and off.
-- **Decision for later:** which ICM LED(s) (spare reds on GPIO21 D3, GPIO36 D12, GPIO41 D15), and
-  whether several alternate.
+- **ICM LED (decided 2026-12-13):** the red LED D3 on GPIO21, per
+  `docs/PCB schematics/In_Cab_Module.pdf`. The demo breadboard uses the same pin.
+- **Decision for later:** whether other LEDs alternate with it (spare reds GPIO36 D12, GPIO41 D15).
 
 ### 14. Lamp fault
 **Status:** DECIDED
@@ -223,14 +243,23 @@ app ↔ ICM Bluetooth format (commands, events, alerts, log and firmware transfe
 - **Plan:** the ICM knows its OTM count from pairing. Partly covers the "missing OTM" open question in
   [pairing.md](pairing.md).
 - **Alert (DECIDED), in two stages:**
-  1. No status from an OTM for ~3 s: the ICM turns on an LED only.
-  2. If it persists: warning beep and a phone notification naming the OTM by its label.
+  1. No ack from an OTM for 1 s: the ICM turns on an LED only.
+  2. Still silent at 3 s: warning beep and a phone notification naming the OTM by its label.
+- **Detection (decided 2026-12-13):** the ICM uses the ESP-NOW acks on its light packets, which go
+  to each OTM every 50 ms (item 10). 1 s with no ack is about 20 missed packets in a row: a real
+  dropout, not one lost packet. This adds no traffic. The 1 s status report (item 16) still carries
+  the health data. Earlier this item used "no status for ~3 s"; one lost 1 s report would have been
+  enough to trip a 1 s limit.
+- **After a power-lost report (decided 2026-12-13):** no `LAMP_SILENT` for an OTM that has reported
+  `POWER_LOST` (item 12), as long as its `LAMP_POWER_LOST` or `UNPLUGGED` alert is active. The
+  silence is explained, and the report is already resent until the ICM acknowledges it, so it needs
+  no second confirmation.
 - **App (decided 2026-12-01):** stage 1 is also sent to the app as an `INFO` alert (shown in the app,
   no phone notification); stage 2 upgrades it to `WARNING`.
 - **Lamps missing at startup (decided 2026-12-01):** if fewer paired OTMs check in after power-up
   than are paired, the ICM raises a trailer-level `LAMPS_MISSING` warning (e.g. `6/8`). Checked 10 s
   after power-up.
-- **Decisions for later:** how long counts as "persists" (tune in testing); which LED.
+- **Decisions for later:** whether 1 s and 3 s need tuning on the beta; which LED.
 
 ### 16. OTM status reports
 **Status:** DECIDED
@@ -406,6 +435,14 @@ app ↔ ICM Bluetooth format (commands, events, alerts, log and firmware transfe
   button or app, but only for a few minutes; then it comes back, repeating until the firmware matches.
 - **Version format (decided 2026-12-01):** firmware versions are date based (`YYYY.MM.DD`); the
   message format has its own protocol number, which is what the app and ICM compare.
+- **When the protocol number changes (decided 2026-12-12):** only when the ESP-NOW packet layout
+  changes (`COMM_PROTOCAL_VERSION` in `include/comm_protocol.h`). A firmware release that leaves the
+  packets alone keeps the same number, so updating one board's firmware never raises this alarm by
+  itself.
+- **Fixed header (decided 2026-12-13):** in every packet layout, `id` stays at byte 0 and `version`
+  (the protocol number) stays at byte 2 of `trailer_message_t`, so byte 1 (`truck_trailer_id`) stays
+  one byte. This lets a board read the protocol number of a packet whose layout it doesn't know, and
+  raise the mismatch instead of dropping it.
 - **Where it's set (decided 2026-12-08):** `FIRMWARE_VERSION` in `include/firmware_version.h`, shared
   by the ICM and OTM builds and read through `app_config_get_firmware_version()`. Changed by hand at
   each release, never generated from the build date (boards built on different days would otherwise

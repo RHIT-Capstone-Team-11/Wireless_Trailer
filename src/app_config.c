@@ -1221,7 +1221,7 @@ bool app_config_signals_are_valid(trailer_signal_mask_t mask)
     } else if ((mask & known) != mask) {
         valid = false;                                  /* unknown bits */
     } else if ((mask & both_turns) == both_turns) {
-        valid = false;                                  /* LEFT and RIGHT both drive OUT2 */
+        valid = false;                                  /* one lamp per OTM, on OUT2 or OUT3 */
     } else if ((mask & TRAILER_SIGNAL_BACKUP) != 0U) {
         valid = false;                                  /* backup input not wired yet (item 20) */
     } else {

@@ -52,11 +52,17 @@ Each OTM gets two things:
 | Signal | Name in commands | OTM output it drives |
 |---|---|---|
 | Running | `RUN` | Running output (OUT1) |
-| Left stop/turn | `LEFT` | Stop/turn output (OUT2) |
-| Right stop/turn | `RIGHT` | Stop/turn output (OUT2) |
-| Backup | `BACKUP` | Backup output (OUT3) |
+| Left stop/turn | `LEFT` | Left stop/turn output (OUT3) |
+| Right stop/turn | `RIGHT` | Right stop/turn output (OUT2) |
+| Backup | `BACKUP` | Backup output (OUT4) |
 
 The OTM stores the signals as one bit each.
+
+- **Two stop/turn outputs (decided 2026-12-13):** the OTM PCB has separate right and left stop/turn
+  outputs, OUT2 and OUT3 (`docs/PCB schematics/On_Trailer_Module.kicad_sch`). Which one is used is a
+  wiring choice: the installer wires the lamp to the output that matches its signals, and the OTM
+  drives only the output its signals select. A cheaper driver with only two outputs may replace the
+  TPS4H160 later, after the demo.
 
 ## App ↔ ICM commands (BLE)
 

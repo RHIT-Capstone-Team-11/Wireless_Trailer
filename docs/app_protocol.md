@@ -136,13 +136,13 @@ rejects anything else with `FAIL <MAC> BAD_LABEL` or `ERR NAME BAD_FORMAT`.
 | Signal | Lamp output | Allowed now |
 |---|---|---|
 | `RUN` | Running (OUT1) | Yes |
-| `LEFT` | Stop/turn (OUT2) | Yes |
-| `RIGHT` | Stop/turn (OUT2) | Yes |
-| `BACKUP` | Backup (OUT3) | **No** – input not wired yet (item 20). Rejected with `BAD_SIGNALS`. The app shows it greyed out with "Not implemented yet" |
+| `LEFT` | Left stop/turn (OUT3) | Yes |
+| `RIGHT` | Right stop/turn (OUT2) | Yes |
+| `BACKUP` | Backup (OUT4) | **No** – input not wired yet (item 20). Rejected with `BAD_SIGNALS`. The app shows it greyed out with "Not implemented yet" |
 
 - At least one signal is required.
-- **`LEFT` and `RIGHT` together are not allowed.** Both drive OUT2, so the lamp would blink with either
-  turn signal. Rejected with `BAD_SIGNALS`.
+- **`LEFT` and `RIGHT` together are not allowed.** One OTM drives one lamp, wired to one stop/turn
+  output (OUT2 or OUT3; see [pairing.md](pairing.md)). Rejected with `BAD_SIGNALS`.
 - Valid today: `RUN`, `LEFT`, `RIGHT`, `RUN,LEFT`, `RUN,RIGHT`.
 
 ### 5.5 Versions
@@ -281,7 +281,7 @@ ALERT WARNING LAMPS_MISSING - 6/8 12 ON
 | URGENT | `LINK_LOST` | `-` | `-` | No lamp is responding (whole link lost). One trailer-wide alert | Any lamp responds again | 11 |
 | WARNING | `FEED_LOST` | lamp | `A` / `B` | One 12 V feed missing | Feed back | 13 |
 | WARNING | `LAMP_FAULT` | lamp | `RUN` / `STOP_TURN` / `BACKUP` | Lamp driver reports a fault on that output | Fault gone | 14 |
-| INFO → WARNING | `LAMP_SILENT` | lamp | `-` | **INFO** after ~3 s with no status from one lamp while others work (LED only). **WARNING** if it persists (beep + phone) | Lamp reports again | 15 |
+| INFO → WARNING | `LAMP_SILENT` | lamp | `-` | **INFO** after 1 s with no ack from one lamp while others work (LED only). **WARNING** at 3 s (beep + phone). Not raised for a lamp under an active `LAMP_POWER_LOST` or `UNPLUGGED` | Lamp reports again | 15 |
 | WARNING | `LAMPS_MISSING` | `-` | `<found>/<expected>` | After power-up, fewer paired lamps have checked in than are paired. Checked **10 s** after power-up | All paired lamps checked in | 15 |
 
 Phone notifications (app side): CRITICAL, URGENT and WARNING notify; users can mute WARNING; CRITICAL
