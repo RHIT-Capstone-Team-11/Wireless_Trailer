@@ -116,3 +116,11 @@ bool cab_wireless_get_peer_status(const uint8_t *peer_mac, trailer_status_t *out
  */
 uint32_t cab_wireless_peer_age_s(const uint8_t *peer_mac);
 
+#ifdef UNIT_TEST
+/**
+ * @brief Test-only hook (built only with -DUNIT_TEST): handle one app command at once, on the calling
+ *        task, as the command worker would. Replies go to icm_ble_send_event().
+ */
+void cab_wireless_test_command(const char *cmd);
+#endif
+

@@ -330,6 +330,10 @@ Agreed 2026-12-13.
 The rest can be split at the team meeting: each item depends only on the foundation and the item
 before it.
 
+**Tests (2026-12-13):** each step comes with on-board tests (`pio test -e icm_test` / `otm_test`) and a
+checklist in `docs/tests/`, to run on the dev modules now and again on the PCBs. Foundation and step 1:
+`ble_connect.md`. Step 2: `light_path.md`. Every new board: `board_bringup.md`.
+
 If pairing slips, a `DEMO_MODE`-only way to add the two OTMs by MAC would keep the demo alive.
 
 ## Where the docs and code disagree

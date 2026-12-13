@@ -1206,3 +1206,11 @@ uint32_t cab_wireless_peer_age_s(const uint8_t *peer_mac) {
     peers_unlock();
     return age_s;
 }
+
+#ifdef UNIT_TEST
+void cab_wireless_test_command(const char *cmd) {
+    if (cmd != NULL) {
+        on_ble_cmd_recv(cmd, (uint16_t)strlen(cmd));
+    }
+}
+#endif

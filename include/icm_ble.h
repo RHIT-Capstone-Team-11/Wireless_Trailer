@@ -36,3 +36,14 @@ esp_err_t icm_ble_register_cmd_cb(icm_ble_cmd_cb_t cb);
  *         or an error code on invalid argument or NimBLE failure.
  */
 esp_err_t icm_ble_send_event(const char *msg);
+
+#ifdef UNIT_TEST
+/*
+ * Test-only hooks (built only with -DUNIT_TEST, where Bluetooth is off): icm_ble_send_event() keeps
+ * each message (up to 24) instead of sending it, so the tests can check the replies.
+ */
+uint32_t icm_ble_test_event_count(void);
+/** @brief The message at index (0 = oldest), or NULL past the end. */
+const char *icm_ble_test_event(uint32_t index);
+void icm_ble_test_clear_events(void);
+#endif

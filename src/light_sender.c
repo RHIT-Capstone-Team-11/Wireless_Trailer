@@ -27,6 +27,10 @@
 static const char *TAG = "LIGHT_SENDER";
 
 static TaskHandle_t s_task = NULL;
+#ifdef UNIT_TEST
+static volatile uint32_t     s_test_send_count = 0U;
+static trailer_light_state_t s_test_last_state = { .raw = 0U };
+#endif
 static StaticTask_t s_task_buffer;
 static StackType_t  s_task_stack[SENDER_TASK_STACK_BYTES];
 
@@ -50,6 +54,10 @@ static void sender_task(void *arg)
         trailer_payload_t payload;
         (void)memset(&payload, 0, sizeof(payload));
         payload.light_state = vehicle_inputs_read();
+#ifdef UNIT_TEST
+        s_test_last_state = payload.light_state;
+        s_test_send_count++;
+#endif
 
         /* No paired OTMs is not an error (cab_wireless_send returns ESP_OK). A failed send to one OTM
          * is retried by the next repeat; whether OTMs answer is tracked from the acks (item 15). */
@@ -82,3 +90,15 @@ esp_err_t light_sender_init(void)
     }
     return err;
 }
+
+#ifdef UNIT_TEST
+uint32_t light_sender_test_send_count(void)
+{
+    return s_test_send_count;
+}
+
+trailer_light_state_t light_sender_test_last_state(void)
+{
+    return s_test_last_state;
+}
+#endif

@@ -74,6 +74,23 @@ static void add_u32_digits(text_line_t *line, uint32_t value)
     }
 }
 
+/*
+ * A field is several appends (space, then its characters). If any of them doesn't fit, put the line
+ * back to where the field started, so a field is either added whole or not at all.
+ */
+static uint16_t field_start(const text_line_t *line)
+{
+    return (line != NULL) ? line->len : 0U;
+}
+
+static void field_end(text_line_t *line, uint16_t start)
+{
+    if ((line != NULL) && line->overflow && (start <= line->len)) {
+        line->len = start;
+        line->text[start] = '\0';
+    }
+}
+
 /* ---------------------------------------------------------------------------
  * Public API
  * ------------------------------------------------------------------------- */
@@ -101,18 +118,23 @@ void text_line_add_str(text_line_t *line, const char *str)
 
 void text_line_add_field(text_line_t *line, const char *str)
 {
+    const uint16_t start = field_start(line);
     add_char(line, ' ');
     text_line_add_str(line, str);
+    field_end(line, start);
 }
 
 void text_line_add_u32(text_line_t *line, uint32_t value)
 {
+    const uint16_t start = field_start(line);
     add_char(line, ' ');
     add_u32_digits(line, value);
+    field_end(line, start);
 }
 
 void text_line_add_i32(text_line_t *line, int32_t value)
 {
+    const uint16_t start = field_start(line);
     add_char(line, ' ');
     if (value < 0) {
         add_char(line, '-');
@@ -121,10 +143,12 @@ void text_line_add_i32(text_line_t *line, int32_t value)
     } else {
         add_u32_digits(line, (uint32_t)value);
     }
+    field_end(line, start);
 }
 
 void text_line_add_mac(text_line_t *line, const uint8_t mac[APP_CONFIG_MAC_LEN])
 {
+    const uint16_t start = field_start(line);
     if (mac == NULL) {
         text_line_add_field(line, "-");
     } else {
@@ -137,10 +161,12 @@ void text_line_add_mac(text_line_t *line, const uint8_t mac[APP_CONFIG_MAC_LEN])
             add_char(line, s_hex_digits[mac[i] & 0x0FU]);
         }
     }
+    field_end(line, start);
 }
 
 void text_line_add_signals(text_line_t *line, trailer_signal_mask_t mask)
 {
+    const uint16_t start = field_start(line);
     bool first = true;
 
     add_char(line, ' ');
@@ -156,6 +182,7 @@ void text_line_add_signals(text_line_t *line, trailer_signal_mask_t mask)
     if (first) {
         add_char(line, '-');
     }
+    field_end(line, start);
 }
 
 void text_line_err(text_line_t *line, const char *command, const char *reason)

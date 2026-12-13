@@ -6,8 +6,8 @@
  *
  * - A line is at most TEXT_LINE_MAX_LEN (128) ASCII bytes, fields separated by one space (5.1).
  * - Built with appends instead of snprintf: MISRA C:2025 Rule 21.6 bans the standard I/O functions.
- * - An append that doesn't fit sets `overflow` and leaves the line as it was; check
- *   text_line_is_ok() before sending.
+ * - An append that doesn't fit sets `overflow` and leaves the line as it was before that append (a
+ *   field is added whole or not at all); check text_line_is_ok() before sending.
  */
 
 #include <stdbool.h>

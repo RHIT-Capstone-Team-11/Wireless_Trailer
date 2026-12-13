@@ -19,3 +19,12 @@
  * @return ESP_OK, or ESP_ERR_NO_MEM if the task couldn't be created.
  */
 esp_err_t light_sender_init(void);
+
+#ifdef UNIT_TEST
+#include <stdint.h>
+#include "comm_protocol.h"
+/* Test-only hooks (built only with -DUNIT_TEST): how many light packets the task has sent (one per
+ * wake-up), and the last state it sent. */
+uint32_t light_sender_test_send_count(void);
+trailer_light_state_t light_sender_test_last_state(void);
+#endif

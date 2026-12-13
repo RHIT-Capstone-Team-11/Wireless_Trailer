@@ -386,6 +386,14 @@ esp_err_t icm_ble_send_event(const char *msg) {
 
 #else
 
+#ifdef UNIT_TEST
+/* Test builds have Bluetooth off: replies are kept here so the tests can check them. */
+#include <string.h>
+#define ICM_BLE_TEST_MAX_EVENTS (24U)
+static char s_test_events[ICM_BLE_TEST_MAX_EVENTS][129];
+static uint32_t s_test_event_count = 0U;
+#endif
+
 esp_err_t icm_ble_init(void) {
     return ESP_OK;
 }
@@ -396,8 +404,38 @@ esp_err_t icm_ble_register_cmd_cb(icm_ble_cmd_cb_t cb) {
 }
 
 esp_err_t icm_ble_send_event(const char *msg) {
+#ifdef UNIT_TEST
+    if (msg == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    const size_t msg_len = strlen(msg);
+    if ((msg_len == 0U) || (msg_len > 128U)) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+    if (s_test_event_count >= ICM_BLE_TEST_MAX_EVENTS) {
+        return ESP_ERR_NO_MEM;
+    }
+    (void)memcpy(s_test_events[s_test_event_count], msg, msg_len + 1U);
+    s_test_event_count++;
+    return ESP_OK;
+#else
     (void)msg;
     return ESP_ERR_NOT_SUPPORTED;
+#endif
 }
+
+#ifdef UNIT_TEST
+uint32_t icm_ble_test_event_count(void) {
+    return s_test_event_count;
+}
+
+const char *icm_ble_test_event(uint32_t index) {
+    return (index < s_test_event_count) ? s_test_events[index] : NULL;
+}
+
+void icm_ble_test_clear_events(void) {
+    s_test_event_count = 0U;
+}
+#endif
 
 #endif /* CONFIG_BT_NIMBLE_ENABLED */
